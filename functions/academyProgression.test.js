@@ -185,3 +185,20 @@ test("PARITY (v6.8): the browser's publishIssues flags the same quiz/video probl
     assert.equal(client, server, JSON.stringify(l));
   }
 });
+
+/* Outline limits: same limits and wording as src/academyCapacity.js (the client's
+   publish check), so the server verdict and the editor agree. */
+test("outlineCapacityIssues mirrors the client's outline limits word for word", async () => {
+  const client = await import("../src/academyCapacity.js");
+  const ids = (n) => Array.from({ length: n }, (_, i) => `l${i}`);
+  const cases = [
+    [],
+    [{ id: "a", title: "Long", lessonIds: ids(200) }],
+    [{ id: "a", title: "Long", lessonIds: ids(201) }, { id: "b", title: "", lessonIds: ids(250) }],
+    Array.from({ length: 51 }, (_, i) => ({ id: `m${i}`, title: `S${i}`, lessonIds: [] })),
+    [{ id: "x" }],
+  ];
+  for (const mods of cases) assert.deepEqual(P.outlineCapacityIssues(mods), client.outlineCapacityIssues(mods));
+  assert.equal(P.outlineCapacityIssues([{ id: "a", title: "Long", lessonIds: ids(201) }])[0].message,
+    "“Long” has 201 lessons. A section can hold up to 200: move some lessons to another section, then publish.");
+});

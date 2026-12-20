@@ -42,6 +42,7 @@ import {
 } from "./academyProgress.js";
 import { parseVideoLink, videoFromRecord, videoRecord, videoInputState, UNRESOLVED_VIDEO_MESSAGE, VIDEO_PROVIDERS } from "./academyVideo.js";
 import { planBulkVideos, leftoverLines, bulkSummary, bulkVideoKey, BULK_VIDEO_MAX, SECTION_LESSON_MAX } from "./academyBulkVideos.js";
+import { capacityRefusal } from "./academyCapacity.js";
 import { blankCourse, hasUnpublishedChanges, courseRuntime, formatRuntime, formatClock } from "./academyDrafts.js";
 import { moveId, outlineRows, moveLessonInOutline, moveLessonToModule, insertLesson, removeLesson, orderCourses, lessonPosition, moveModule, moduleIndexFromSlot, outlineSpan, outlineCanDrop,
   NO_SECTION, isNamedSection, namedSections, topNoSectionId, ensureNoSection, defaultSectionName, addSection, renameSection, removeSectionTo, moveLessonToGroup, describeDrop, dropGroup, moveSectionAmongNamed,
@@ -733,7 +734,7 @@ export function backDestination({ cid, item, liveCourse, liveLessons = [], categ
   return { label: "Back to Academy", to: "/learn", note };
 }
 
-function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "", pathCtx = "", R, onCreated }) {
+export function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "", pathCtx = "", R, onCreated }) {
   const [routeId] = useState(routeIdProp);               // "new" stays "new" for this screen's life
   const admin = isAcademyAdmin(me);
   const narrow = useMediaQuery("(max-width: 899px)");
@@ -857,10 +858,21 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
      model (store.getModel), never from this render's copy — so a rename that was
      just committed (a name field's blur fires before the next click) can't be
      overwritten by an immediate add / remove / move. Undo is one-use. */
-  const changeOutline = (after, label, message) => recordMove({
-    before: currentModules(), after, label, message, same: sameData, undo,
-    save: (m) => store.setModules(m), current: currentModules,
-  });
+  // Outline limits (academyCapacity.js): a change that would put a section over its
+  // lesson limit, or the course over its section limit, is refused with a message and
+  // the outline stays as it was. Returns whether the change was made.
+  const refuseOverCapacity = (after) => {
+    const r = capacityRefusal(currentModules(), after);
+    if (r) undo.notify(r.message, { error: true });
+    return !!r;
+  };
+  const changeOutline = (after, label, message) => {
+    if (refuseOverCapacity(after)) return Promise.resolve(false);
+    return recordMove({
+      before: currentModules(), after, label, message, same: sameData, undo,
+      save: (m) => store.setModules(m), current: currentModules,
+    });
+  };
   const groupName = (mods, group) => { const m = mods.find((x) => x.id === group); return m && isNamedSection(m) ? `“${m.title.trim()}”` : ungroupedLabel(mods, group); };
   const onOutlineMove = (rowId, slot) => {
     const cur = currentModules();
@@ -885,6 +897,7 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
     if (kind === "bulk") { setDialog({ kind: "bulk", ...where }); return; }
     const lid = newLessonId();
     const next = placeNew(currentModules(), lid, where);
+    if (refuseOverCapacity(next)) return;
     store.addLesson(lid, emptyLesson(kind, next.find((m) => (m.lessonIds || []).includes(lid))?.id || ""), next);
     select(lid);
   };
@@ -892,8 +905,10 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
     let mods = currentModules(); const ids = [];
     let afterId = where.afterId || null;
     for (const c of cands) {
-      const lid = newLessonId(); ids.push(lid);
-      mods = afterId ? insertLesson(mods, lid, { afterId }) : placeNew(mods, lid, { group: where.group });
+      const lid = newLessonId();
+      const next = afterId ? insertLesson(mods, lid, { afterId }) : placeNew(mods, lid, { group: where.group });
+      if (refuseOverCapacity(next)) break;                  // the rest stay in the dialog's list
+      mods = next; ids.push(lid);
       afterId = lid;
       store.addLesson(lid, { ...emptyLesson("video", mods.find((m) => m.lessonIds.includes(lid)).id), title: c.meta?.title || "", video: videoRecord(c.parsed), videoMeta: c.meta ? { ...c.meta, id: c.parsed.id } : null }, mods);
     }
@@ -1003,12 +1018,17 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
       });
       if (out.ok) { if (out.refreshError) setRefresh({ state: "error" }); return; }
       const e = out.error;
-      if (e?.code === "conflict") store.reloadFromServer();
+      // A conflict loads the other version only when nothing typed here is unsaved;
+      // otherwise everything stays as it is and the save bar asks (Load theirs / Keep mine).
+      const keptLocal = e?.code === "conflict" && store.hasUnsaved();
+      if (e?.code === "conflict") { if (keptLocal) store.markConflict(); else store.reloadFromServer(); }
       const kind = e?.code === "conflict" ? "conflict" : e?.code === "blocked" ? "blocked" : e?.code === "uploading" ? "uploading"
         : isOfflineError(e) ? "network" : (e?.code === "permission-denied" || /permission/i.test(e?.message || "")) ? "permission" : "error";
       if (kind === "blocked") { setAttempted(true); setReadyOpen(true); }
       setPublish({ state: "error", kind, blockers: e?.blockers, showCategory,
-        message: kind === "conflict" ? "Someone else changed this course just now. We've loaded their version. Check it, then publish again."
+        message: kind === "conflict" ? (keptLocal
+          ? "Someone else changed this course just now, so nothing was published. Your edits are still here: choose Load their version or Keep mine, then publish again."
+          : "Someone else changed this course just now. We've loaded their version. Check it, then publish again.")
           : kind === "network" ? "The connection dropped, so we couldn't confirm the publish. Check your connection and try again — trying again won't publish twice."
           : kind === "permission" ? (showCategory ? "You don't have permission to show this category, so nothing was published." : "You don't have permission to publish this course.")
           : e?.message || "Couldn't publish." });
@@ -1252,7 +1272,7 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
           onRemove={(dest) => { removeSection(sec.id, dest); setDialog(null); }} onClose={() => setDialog(null)} />;
       })()}
       {dialog?.kind === "bulk" && <BulkVideoDialog existing={Object.values(lessons).map((l) => bulkVideoKey(l.video)).filter(Boolean)} room={bulkRoom(dialog)}
-        onAdd={(c) => { const ids = addVideos(c, { afterId: dialog.afterId, group: dialog.group }); if (ids.length) setDialog((d) => (d && d.kind === "bulk" ? { ...d, afterId: ids[ids.length - 1] } : d)); }}
+        onAdd={(c) => { const ids = addVideos(c, { afterId: dialog.afterId, group: dialog.group }); if (ids.length) setDialog((d) => (d && d.kind === "bulk" ? { ...d, afterId: ids[ids.length - 1] } : d)); return ids; }}
         onClose={() => setDialog(null)} />}
       {dialog?.kind === "deps" && (() => {
         const target = lessons[dialog.id];
@@ -2016,13 +2036,16 @@ export function BulkVideoDialog({ existing = [], room = SECTION_LESSON_MAX, onAd
   const reviewing = !!plan;
   // Add this batch; if lines are left (past the limit, or needing a fix), go back
   // to the box with just those — otherwise close.
+  // onAdd returns the ids it added; any it couldn't add (the section filled up
+  // meanwhile) go back in the box too, in pasted order.
   const add = () => {
-    const left = leftoverLines(plan);
-    onAdd(valid);
+    const res = onAdd(valid);
+    const n = Array.isArray(res) ? res.length : valid.length;
+    const left = leftoverLines(plan, valid.slice(n));
     if (!left.length) { onClose(); return; }
     run.current++;
     setText(left.join("\n")); setCands([]); setPlan(null);
-    setNote(`Added ${valid.length} video${valid.length === 1 ? "" : "s"}. ${left.length} link${left.length === 1 ? " is" : "s are"} left below: review them to add the next batch, or fix the ones that aren't supported links.`);
+    setNote(`Added ${n} video${n === 1 ? "" : "s"}. ${left.length} link${left.length === 1 ? " is" : "s are"} left below: review them to add the next batch, or fix the ones that aren't supported links.`);
   };
   return (
     <SmallDialog title="Add multiple videos" onClose={onClose} actions={<>

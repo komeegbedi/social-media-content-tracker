@@ -1,5 +1,6 @@
 import { isValidVideoRecord } from "./academyVideo.js";
 import { TEXT_LIMIT, isTextTooLong } from "./academyTextLimit.js";
+import { outlineCapacityIssues } from "./academyCapacity.js";
 /* IFC Creative Academy — domain logic for courses, lessons, progress and quiz
    completion (pure, DOM/Firebase-free; mirrored by functions/academyScoring.js
    for the server side). Everything here is (data) -> value.
@@ -764,6 +765,8 @@ export function publishIssues(course, lessons, categoryIds = null) {
   if (tooLong(course.about)) add({ key: "about-long", kind: "missing", item: "details", field: "about", label: "About this course", message: `Shorten this text to ${TEXT_LIMIT.toLocaleString("en")} characters or fewer.`, blocker: "The course description is too long.", fix: "Shorten" });
   const all = flatLessons(course, lessons);
   if (!all.length) add({ key: "lessons", kind: "missing", item: "details", field: "outline", label: "Course content", message: "Add at least one lesson.", fix: "Add content" });
+  // outline limits (academyCapacity.js; the server's publish check says the same)
+  for (const c of outlineCapacityIssues(course.modules)) add({ key: `cap:${c.moduleId || "sections"}`, kind: "missing", item: "details", field: "outline", label: "Course outline", message: c.message, fix: "Review outline" });
   all.forEach((l, i) => {
     const name = String(l.title || "").trim();
     const where = name ? `“${name}”` : `Item ${i + 1}`;
