@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   parseVideoLink, videoRecord, videoFromRecord, shouldPersistPosition, resumePosition, videoWatchedFromEvent,
+  videoKey, sameVideo, videoInputState,
 } from "./academyVideo.js";
 
 test("YouTube: watch, short, shorts, embed, live, nocookie and mobile links all normalise to one id", () => {
@@ -114,4 +115,33 @@ test("Vimeo events: only the player's own error event is a failure; autoplay ref
   assert.ok(vimeoProvesPlayback("playing") && vimeoProvesPlayback("time") && vimeoProvesPlayback("ended"));
   assert.ok(!vimeoProvesPlayback("play-requested"), "a play REQUEST is not proof (observed: play then drminitfailed, no progress)");
   assert.ok(!vimeoProvesPlayback("ready") && !vimeoProvesPlayback("time-zero") && !vimeoProvesPlayback("autoplay-blocked"));
+});
+
+test("video identity: provider + id + Vimeo privacy hash; legacy records without a hash keep working", () => {
+  assert.equal(videoKey({ provider: "vimeo", id: "123456789", hash: "ABCDEF12" }), "vimeo:123456789:abcdef12");
+  assert.equal(videoKey({ provider: "vimeo", id: "123456789" }), "vimeo:123456789:");
+  assert.equal(videoKey({ provider: "youtube", id: "dQw4w9WgXcQ" }), "youtube:dQw4w9WgXcQ:");
+  assert.equal(videoKey(null), null);
+  assert.equal(videoKey({ provider: "evil", id: "x" }), null);
+  // a changed privacy hash is a different video (the old hash can't play it)
+  assert.equal(sameVideo({ provider: "vimeo", id: "123456789", hash: "abcdef12" }, { provider: "vimeo", id: "123456789", hash: "0123abcd" }), false);
+  assert.equal(sameVideo({ provider: "vimeo", id: "123456789" }, { provider: "vimeo", id: "123456789", hash: "abcdef12" }), false);
+  assert.equal(sameVideo({ provider: "vimeo", id: "123456789", hash: "ABCDEF12" }, { provider: "vimeo", id: "123456789", hash: "abcdef12" }), true);
+  assert.equal(sameVideo({ provider: "youtube", id: "dQw4w9WgXcQ" }, { provider: "youtube", id: "dQw4w9WgXcQ" }), true);
+});
+
+test("link box state is kept apart from the stored record", () => {
+  const stored = { provider: "vimeo", id: "123456789", hash: "abcdef12" };
+  assert.deepEqual(videoInputState("", stored), { state: "empty", changed: true });
+  assert.deepEqual(videoInputState("   ", null), { state: "empty", changed: false });
+  const bad = videoInputState("https://vimeo.com/about", stored);
+  assert.equal(bad.state, "invalid"); assert.equal(bad.changed, false); assert.ok(bad.reason);
+  assert.equal(videoInputState("https://vimeo.com/12", stored).state, "invalid");           // unfinished input
+  assert.equal(videoInputState("https://vimeo.com/123456789/abcdef12", stored).changed, false);
+  assert.equal(videoInputState("https://player.vimeo.com/video/123456789?h=abcdef12", stored).changed, false);
+  const rehash = videoInputState("https://vimeo.com/123456789/0123abcd", stored);
+  assert.equal(rehash.changed, true); assert.deepEqual(rehash.record, { provider: "vimeo", id: "123456789", hash: "0123abcd" });
+  const yt = videoInputState("https://youtu.be/dQw4w9WgXcQ", stored);
+  assert.equal(yt.changed, true); assert.deepEqual(yt.record, { provider: "youtube", id: "dQw4w9WgXcQ" });
+  assert.equal(videoInputState("https://vimeo.com/123456789", { provider: "vimeo", id: "123456789" }).changed, false);  // legacy record
 });

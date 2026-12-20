@@ -859,11 +859,21 @@ function AdminPeople({ users, tasks, focusUser, onEditUser, onDeleteUser, onRemo
   );
 }
 
+// What a failed removal tells the admin: the server's reason when it refused the
+// request (it's written for them), otherwise that nothing is lost by retrying —
+// the removal resumes from where it stopped.
+function removalErrorText(e) {
+  const code = String((e && e.code) || "");
+  if (["functions/failed-precondition", "functions/invalid-argument", "functions/permission-denied", "functions/not-found"].includes(code) && e.message) return e.message;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return "You're offline. Reconnect, then try again.";
+  return "Couldn't finish removing this person. Try again — it continues from where it stopped.";
+}
+
 /* A deliberate removal flow. Removal is NOT operationally reversible (no one-click
    restore): it disables the account, clears notifications/tokens, and reassigns or
    releases active work — historical attribution is kept. The copy states this plainly
    and lets the admin reassign the person's active work or leave it for pickup. */
-function RemoveUserModal({ user, tasks, team, onClose, onConfirm }) {
+export function RemoveUserModal({ user, tasks, team, onClose, onConfirm }) {
   // Owned by uid (rename-safe); the legacy owner-name match only for tasks without uid identity.
   const owned = tasks.filter(t => t.status !== "Posted" && !t.deletedAt
     && (t.ownerUid ? t.ownerUid === user.id : (!Array.isArray(t.assigneeUids) && t.owner === user.name)));
@@ -872,10 +882,20 @@ function RemoveUserModal({ user, tasks, team, onClose, onConfirm }) {
   const [mode, setMode] = useState("unassign");
   const [target, setTarget] = useState(others[0]?.id || ""); // uid — the stable identity the server validates
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const inFlight = useRef(false);   // one request at a time, even for a fast double-click
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
+  // On success the parent closes the dialog. On failure the dialog stays, keeps the
+  // admin's choices, says why, and can be retried — never stuck on "Removing…".
   const go = async () => {
-    setBusy(true);
-    await onConfirm({ mode, target: mode === "reassign" ? target : undefined });
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true); setError("");
+    try { await onConfirm({ mode, target: mode === "reassign" ? target : undefined }); }
+    catch (e) { if (mounted.current) { setError(removalErrorText(e)); setBusy(false); } }
+    finally { inFlight.current = false; }
   };
 
   return (
@@ -914,6 +934,7 @@ function RemoveUserModal({ user, tasks, team, onClose, onConfirm }) {
             </div>
           </> : <p className="sb-sub">They don't own any active tasks.</p>}
 
+          {error && <p className="sb-fielderr" role="alert">{error}</p>}
           <div className="sb-btnrow" style={{marginTop:8}}>
             <BusyButton className="sb-btn danger" busy={busy} disabled={mode==="reassign" && !target}
               busyLabel="Removing…" actionLabel="Remove from team" onClick={go}>Remove from team</BusyButton>

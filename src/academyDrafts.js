@@ -188,16 +188,21 @@ export function courseTimeFacts(lessons, fmtMin = (m) => `${m} min`) {
   const b = part(bon);
   return { required: part(req), bonus: bon.length ? `${bon.length} bonus lesson${bon.length === 1 ? "" : "s"}${b.length ? `: ${b.join(", ")}` : ""}` : null };
 }
+// Rounded to the nearest minute ONCE, then split — so 59 min 59 s is "1 h",
+// never "60 min", and 1 h 59 min 59 s is "2 h", never "1 h 60 min". Under half
+// a minute shows seconds. Absent, negative or non-finite input shows nothing.
 export function formatRuntime(sec) {
-  const s = Math.round(Number(sec) || 0);
-  if (!s) return "";
-  const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
+  const s = Math.round(Number(sec));
+  if (!Number.isFinite(s) || s <= 0) return "";
+  const total = Math.round(s / 60);
+  if (!total) return `${s} s`;
+  const h = Math.floor(total / 60), m = total % 60;
   if (h) return m ? `${h} h ${m} min` : `${h} h`;
-  return m ? `${m} min` : `${s} s`;
+  return `${m} min`;
 }
 export const formatClock = (sec) => {
-  const s = Math.round(Number(sec) || 0);
-  if (!s) return "";
+  const s = Math.round(Number(sec));
+  if (!Number.isFinite(s) || s <= 0) return "";
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
   return h ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
 };

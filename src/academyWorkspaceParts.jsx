@@ -21,6 +21,7 @@ import { isMeaningfulCourse, planDraftLessonWrites, mergeHead } from "./academyD
 import { isOnline, isOfflineError } from "./useOnline.js";
 import { normalizeLinkInput, isValidResourceUrl, newLink, applyLinkMeta, sourceLabel } from "./academyLinks.js";
 import { loadCourseWorkspace, saveCourseDraft, cleanupDraftImages, fetchLinkMetadata, useDraftHead } from "./academyData.js";
+import { textUsage } from "./academyTextLimit.js";
 
 /* =====================================================================
    Course draft store
@@ -263,6 +264,7 @@ export function RichTextField({ id, label, value, format = MD_LEGACY, onChange, 
   const linkBtn = useRef(null);
   const [modeNote, setModeNote] = useState("");
   const lblId = `${id}-lbl`;
+  const usage = textUsage(value);                  // near / over the shared limit (academyTextLimit.js)
 
   const paint = (src) => { touched.current = false; if (ed.current) { ed.current.innerHTML = markdownToHtml(src, fmtRef.current) || "<p><br></p>"; setEmpty(!String(src || "").trim()); } };
   // first paint + external changes (reload, undo, another tab) — never on our own typing
@@ -279,7 +281,9 @@ export function RichTextField({ id, label, value, format = MD_LEGACY, onChange, 
     if (!ed.current) return;
     if (edited) touched.current = true;
     if (!touched.current) return;                 // focus/blur without editing: write nothing
-    const md = htmlToMarkdown(ed.current).slice(0, 20000);
+    // never cut short here: over-long text is shown as over the limit (textUsage)
+    // and refused by the save with a message, while it stays in the editor
+    const md = htmlToMarkdown(ed.current);
     setEmpty(!ed.current.textContent.trim() && !ed.current.querySelector("li"));
     if (md !== last.current || (edited && fmtRef.current !== MD_CURRENT)) { last.current = md; fmtRef.current = MD_CURRENT; onChange(md, MD_CURRENT); }
   };
@@ -380,7 +384,7 @@ export function RichTextField({ id, label, value, format = MD_LEGACY, onChange, 
               aria-label={inLink ? `Edit link (${MOD}K)` : `Link (${MOD}K)`} title={inLink ? `Edit link (${MOD}K)` : `Link (${MOD}K)`} className={inLink ? "on" : undefined}><LinkIcon className="hi hi-xs" aria-hidden="true" />{inLink ? "Edit link" : "Link"}</button>
           </div>
           <div id={id} ref={ed} className={"ac-rte ac-md" + (empty ? " is-empty" : "")} contentEditable suppressContentEditableWarning
-            role="textbox" aria-multiline="true" aria-labelledby={lblId} tabIndex={0} data-placeholder={placeholder}
+            role="textbox" aria-multiline="true" aria-labelledby={lblId} aria-describedby={usage ? `${id}-usage` : undefined} tabIndex={0} data-placeholder={placeholder}
             style={{ minHeight: `${Math.max(3, rows) * 1.55}em` }}
             onInput={() => emit(true)} onBlur={() => emit(false)} onKeyDown={onKey} onPaste={onPaste} onClick={onEditorClick} onAuxClick={(e) => { if (e.target.closest?.("a")) e.preventDefault(); }} />
           {linking && <LinkPopover key={linking.ctx.mode + (linking.ctx.anchor ? "a" : "") } ctx={linking.ctx} getRect={linkRect} idBase={id}
@@ -388,12 +392,14 @@ export function RichTextField({ id, label, value, format = MD_LEGACY, onChange, 
         </>
       ) : (
         <>
-          <textarea id={id} rows={rows} value={value || ""} placeholder={placeholder} maxLength={20000} aria-labelledby={lblId}
+          <textarea id={id} rows={rows} value={value || ""} placeholder={placeholder} aria-labelledby={lblId} aria-describedby={usage ? `${id}-usage` : undefined}
             onChange={(e) => { last.current = e.target.value; onChange(e.target.value, format); }} className="ac-mdsource" spellCheck />
           <div className="ac-hint">{forcedSource && !modeNote ? "Shown as Markdown source so its formatting stays exactly as written. " : ""}{format === MD_CURRENT ? MARKDOWN_HELP_V2 : MARKDOWN_HELP}</div>
         </>
       )}
       {modeNote && <div className="ac-hint" role="status">{modeNote}</div>}
+      {/* polite (status), not an alert: it changes with every keystroke */}
+      {usage && <div id={`${id}-usage`} className={usage.level === "over" ? "ac-fielderr" : "ac-hint"} role="status">{usage.message}</div>}
       {hint && <div className="ac-hint">{hint}</div>}
     </div>
   );
@@ -477,6 +483,19 @@ const blankQ = () => ({ id: newId(), prompt: "", multi: false, options: [{ id: n
    them yet (only after the author touched that control or tried to publish —
    an untouched new form never opens covered in errors). */
 export const PublishCheckCtx = React.createContext(null);
+/* An editor field whose on-screen text hasn't become stored data yet (e.g. a
+   video link that isn't valid) reports it here while it's shown, so publishing
+   is blocked instead of using the last stored value. Cleared when fixed or when
+   the field goes away. */
+export function useUnresolvedInput(item, field, label, message) {
+  const ctx = React.useContext(PublishCheckCtx);
+  const report = ctx && ctx.reportInput;
+  React.useEffect(() => {
+    if (!report) return undefined;
+    report(item, field, message ? { key: `in:${item}:${field}`, kind: "missing", item, field, label, message, blocker: `${label}: ${message}`, fix: "Fix link" } : null);
+    return () => report(item, field, null);
+  }, [report, item, field, label, message]);
+}
 export function usePublishErr(item) {
   const ctx = React.useContext(PublishCheckCtx);
   return (field, controlId) => {

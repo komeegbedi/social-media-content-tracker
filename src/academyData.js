@@ -23,6 +23,8 @@ import { logIssue } from "./logging";
 import { courseCounters, newId, toMs, normalizeCategory, normalizeTopics, nameKey, slugId,
   isAcademyEditor, ACADEMY_CATEGORIES, LEGACY_CATEGORY_IDS, quizMode, publishBlockers, flatLessons, categoryIdFromName } from "./academyProgress.js";
 import { videoRecord } from "./academyVideo.js";
+import { fitText } from "./academyTextLimit.js";
+import { SECTION_LESSON_MAX } from "./academyBulkVideos.js";
 import { createStarterCategories } from "./academyBootstrap.js";
 import { runCourseDeletion, pathsReferencingCourse, REF, classifyImageRefs, PENDING_IMAGES_MAX } from "./academyDeletion.js";
 import { courseRow } from "./academyCategoryDeletion.js";
@@ -603,10 +605,10 @@ export const shapePriorKnowledge = (pk, selfId = null) => ({
 export const courseShape = (d) => ({
   title: String(d.title || "").trim().slice(0, 120),
   category: normalizeCategory(d.category), level: d.level, topics: normalizeTopics(d.topics), topicIds: topicIdsOf(d),
-  about: String(d.about || "").slice(0, 20000),
+  about: fitText(d.about),
   outcomes: (d.outcomes || []).map((s) => String(s).trim()).filter(Boolean).slice(0, 20),
   requirements: (d.requirements || []).map((s) => String(s).trim()).filter(Boolean).slice(0, 20),
-  modules: (d.modules || []).slice(0, 50).map((m) => ({ id: m.id || newId(), title: String(m.title || "").slice(0, 120), lessonIds: (m.lessonIds || []).slice(0, 200) })),
+  modules: (d.modules || []).slice(0, 50).map((m) => ({ id: m.id || newId(), title: String(m.title || "").slice(0, 120), lessonIds: (m.lessonIds || []).slice(0, SECTION_LESSON_MAX) })),
   cover: d.cover || null,
   previewVideo: d.previewVideo ? videoRecord(d.previewVideo.ok ? d.previewVideo : { ok: true, ...d.previewVideo }) : null,
   // v6.6 "Recommended prior knowledge": advisory course ids + a short note (never a gate)
@@ -621,7 +623,7 @@ export const courseShape = (d) => ({
    writers (createCourse, updateCourse, saveLesson, deleteLesson, getQuizKey)
    were removed so nothing can save a live course or lesson another way. */
 export async function saveCourseOrder(me, courseId, course, modules, lessons) {
-  const patch = { modules: modules.map((m) => ({ id: m.id || newId(), title: String(m.title || "").slice(0, 120), lessonIds: (m.lessonIds || []).slice(0, 200) })), updatedAt: serverTimestamp(), updatedBy: me.id };
+  const patch = { modules: modules.map((m) => ({ id: m.id || newId(), title: String(m.title || "").slice(0, 120), lessonIds: (m.lessonIds || []).slice(0, SECTION_LESSON_MAX) })), updatedAt: serverTimestamp(), updatedBy: me.id };
   Object.assign(patch, courseCounters({ ...course, modules: patch.modules }, lessons));
   await updateDoc(doc(db, "courses", courseId), patch);
 }
@@ -640,7 +642,7 @@ const guideShape = (d) => ({
   video: d.video ? videoRecord(d.video.ok ? d.video : { ok: true, ...d.video }) : null,
   thumbMode: d.thumbMode === "custom" && d.thumb ? "custom" : "source",
   videoMeta: d.video ? shapeVideoMeta(d.videoMeta) : null,
-  body: String(d.body || "").slice(0, 20000),
+  body: fitText(d.body),
   resources: (d.resources || []).filter((r) => r && r.url).slice(0, 20).map(shapeResource),
   thumb: d.thumb || null,
   durationMinutes: Math.max(0, Math.round(Number(d.durationMinutes) || 0)),
@@ -661,7 +663,7 @@ const shapeGuideDraft = (g) => ({
   video: g.video ? videoRecord(g.video.ok ? g.video : { ok: true, ...g.video }) : null,
   videoMeta: g.video ? shapeVideoMeta(g.videoMeta) : null,
   thumbMode: g.thumbMode === "custom" && g.thumb ? "custom" : "source",
-  body: String(g.body || "").slice(0, 20000),
+  body: fitText(g.body),
   resources: (g.resources || []).filter((r) => r && r.url).slice(0, 20).map(shapeResource),
   thumb: g.thumb || null,
   durationMinutes: g.video ? 0 : Math.max(0, Math.round(Number(g.durationMinutes) || 0)),   // a reading estimate, text-only
@@ -896,7 +898,7 @@ export const lessonShape = (d) => ({
   moduleId: d.moduleId || "",
   kind: ["video", "written", "exercise", "resource"].includes(d.kind) ? d.kind : (d.video ? "video" : "written"),
   video: d.video ? videoRecord(d.video.ok ? d.video : { ok: true, ...d.video }) : null,
-  description: String(d.description || "").slice(0, 20000),
+  description: fitText(d.description),
   resources: (d.resources || []).filter((r) => r && r.url).slice(0, 20).map(shapeResource),
   thumb: d.thumb || null,
   thumbMode: d.thumbMode === "custom" && d.thumb ? "custom" : "source",
