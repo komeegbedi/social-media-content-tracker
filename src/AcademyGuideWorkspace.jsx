@@ -19,7 +19,7 @@ import { Field, CategorySelect, TopicsField, ThumbnailChoice, RequiredTag } from
 import { RichTextField, LinkList, SaveStatus, PublishCheckCtx } from "./academyWorkspaceParts.jsx";
 import { Crumbs, Flash, Readiness, useWorkspaceLeaveGuard, useTaxonomy } from "./AcademyWorkspace.jsx";
 import { learnManagePath, learnGuidePath, learnCategoryPath, learnPreviewGuidePath } from "./nav.js";
-import { parseVideoLink, videoFromRecord, videoRecord } from "./academyVideo.js";
+import { parseVideoLink, videoFromRecord, videoInputState, UNRESOLVED_VIDEO_MESSAGE } from "./academyVideo.js";
 import { categoryIn, isAcademyAdmin, normalizeCategory } from "./academyProgress.js";
 import { formatClock, mergeHead } from "./academyDrafts.js";
 import { runPublishPhases } from "./academyPublishFlow.js";
@@ -166,9 +166,11 @@ export function GuideWorkspace({ me, id: routeId, categoryParam = "", pathCtx = 
     return () => { live = false; };
   }, [dialog, gid, checkTry]);
 
-  if (status === "loading" || !model) return <div className="sb-page"><Skeleton lines={8} /></div>;
+  // "missing" / "error" are checked FIRST: a failed first load has no model yet, and
+  // must show its message and Try again — never an endless skeleton.
   if (status === "missing") return <div className="sb-page"><Crumbs R={R} items={[{ label: "Academy", to: "/learn/manage" }, { label: "Not found" }]} /><div className="sb-empty"><p>This resource doesn't exist any more. It may have been deleted.</p><AppLink className="sb-btn compact" to="/learn/manage" navigate={R.navigate}>Go to Academy management</AppLink></div></div>;
   if (status === "error") return <div className="sb-page"><div className="sb-empty" role="alert">{save.message || "Couldn't load this resource."} <button type="button" className="ac-link" onClick={store.reload}>Try again</button></div></div>;
+  if (status === "loading" || !model) return <div className="sb-page"><Skeleton lines={8} /></div>;
 
   const g = model.guide, live = model.live;
   const up = (patch) => store.update(patch);
@@ -178,15 +180,20 @@ export function GuideWorkspace({ me, id: routeId, categoryParam = "", pathCtx = 
   const liveStatus = !live ? "never" : live.status;
   const changes = model.draftExists && liveStatus === "published" && model.head.rev > model.head.publishedRev;
   const categoryIds = tax.bootstrap ? null : tax.records.map((r) => r.id);
-  const issues = guidePublishIssues(g, categoryIds);
+  // a link box showing an invalid link blocks publishing (the stored video is
+  // still the last valid one, which isn't what the editor sees)
+  const issues = parsed && !parsed.ok
+    ? [...guidePublishIssues(g, categoryIds).filter((i) => i.field !== "video" && i.field !== "content"),
+       { key: "video-input", kind: "missing", item: "details", field: "video", label: "Video link", message: UNRESOLVED_VIDEO_MESSAGE, blocker: UNRESOLVED_VIDEO_MESSAGE, fix: "Fix link" }]
+    : guidePublishIssues(g, categoryIds);
   const err = (field, ctl) => { const i = issues.find((x) => x.field === field || (field === "content" && x.field === "content")); return i && (attempted || touched.has(ctl)) ? i.message : ""; };
   const title = (g.title || "").trim() || "New resource";
   const kind = guideKind(g);
   const setVideoUrl = (v) => {
     setUrl(v);
-    const p = v.trim() ? parseVideoLink(v) : null;
-    if (!v.trim()) up({ video: null, videoMeta: null });
-    else if (p?.ok && (!g.video || g.video.id !== p.id || g.video.provider !== p.provider)) up({ video: videoRecord(p), videoMeta: null, durationMinutes: 0 });
+    const s = videoInputState(v, g.video);
+    if (s.state === "empty") up({ video: null, videoMeta: null });
+    else if (s.state === "valid" && s.changed) up({ video: s.record, videoMeta: null, durationMinutes: 0 });
   };
   // the provider's title is a SUGGESTION: fill an empty title or replace one we filled; never the author's own
   const onMeta = (meta) => {

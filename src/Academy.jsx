@@ -54,6 +54,7 @@ import {
   useLeaderCourseProgressIn, useLeaderGuideReviewsIn, useCategoryArt, useIntroState, setIntroWatched,
   useCategoryRecords, useCategoryIndex, useTopicRecords, retryCategoryReads, loadCourseWorkspace, useCourseDrafts, useGuideDrafts, loadGuideWorkspace,
 } from "./academyData.js";
+import { CategoryReadError } from "./academyCategorySetup.jsx";
 /* Editing code is its own chunk (round 7): learners never download the
    workspace or the editors. Each editor is wrapped in the editor scope it needs. */
 const AcademyWorkspace = retryableLazy(() => guardedImport("AcademyWorkspace", () => import("./AcademyWorkspace.jsx")));
@@ -499,6 +500,8 @@ function CategoryPage({ me, users, isAdmin, categoryId, R, preview = false }) {
   // Hooks stay ABOVE the early returns (they'd change the hook order once the taxonomy loads).
   const draftDocs = useCourseDrafts(preview ? me : null);
   const guideDraftDocs = useGuideDrafts(preview ? me : null);
+  // a failed category read says so (with Try again) — never an endless skeleton
+  if (tax.error) return <div className="sb-page"><CategoryReadError /></div>;
   if (!tax.loaded) return <div className="sb-page"><Skeleton lines={6} /></div>;
   if (!category) return <NotAvailable R={R} what="category" />;
   // Same ordering function as the workspace's drag-and-drop list.
@@ -597,7 +600,8 @@ function AllCategories({ me, R }) {
     <div className="sb-page ac-home">
       <Breadcrumb R={R} items={[{ label: "Learn", to: "/learn" }, { label: "All categories" }]} />
       <h1 className="ac-h1">All categories</h1>
-      {!loaded ? (
+      {tax.error ? <CategoryReadError />
+      : !loaded ? (
         <div className="ac-catgrid" aria-busy="true" aria-label="Loading categories">{[0, 1, 2, 3].map((i) => <div key={i} className="ac-catcard"><div className="ac-catart sb-skel" style={{ aspectRatio: "3 / 4" }} /></div>)}</div>
       ) : cErr ? <div className="sb-empty" role="alert">Couldn't load the Academy. Check your connection and try again.</div>
         : tax.visible.length === 0 ? <div className="sb-empty">No categories yet.</div>
@@ -665,7 +669,8 @@ function BrowsePage({ me, isAdmin, browse, R }) {
         <span className="ac-cardsub">{loaded ? `${list.length} result${list.length === 1 ? "" : "s"}` : ""}</span>
         <label className="ac-cardsub">Sort <select className="sb-select" value={browse.sort || ""} onChange={(e) => set({ sort: e.target.value })} aria-label="Sort results"><option value="">Relevance</option><option value="recent">Recently added</option></select></label>
       </div>
-      {!loaded ? <CourseGridSkeleton />
+      {tax.error ? <CategoryReadError />
+        : !loaded ? <CourseGridSkeleton />
         : cErr ? <div className="sb-empty" role="alert">Couldn't load the library.</div>
         : list.length === 0 ? <div className="sb-empty">Nothing matches {browse.q ? <>“{browse.q}”</> : "those filters"}.</div>
         : (
@@ -790,6 +795,7 @@ function CourseOverview({ me, users, isAdmin, courseId, pathCtx = null, R }) {
     if (course.data?.title) document.title = `${course.data.title} · Learn · IFC Creatives Board`;
   }, [course.data?.title]);
 
+  if (tax.error) return <div className="sb-page"><BackLink to="/learn" label="Creative Academy" R={R} /><CategoryReadError /></div>;
   if (!course.loaded || !tax.loaded) return <div className="sb-page" aria-busy="true"><BackLink to="/learn" label="Creative Academy" R={R} /><Skeleton lines={6} /></div>;
   if (!visible) return <NotAvailable R={R} />;
   // The course record is here: show its title and cover now; lessons and the

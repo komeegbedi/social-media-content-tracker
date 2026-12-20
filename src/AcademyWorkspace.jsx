@@ -40,7 +40,8 @@ import {
   publishBlockers, publishIssues, flatLessons, orderedCurriculum, toMs, newId, normalizeCategory, DEFAULT_PASS_MARK, quizMode,
   prerequisitesOf, validatePrerequisites, dependentsOf, MAX_PREREQUISITES, eligiblePrerequisites,
 } from "./academyProgress.js";
-import { parseVideoLink, videoFromRecord, videoRecord, VIDEO_PROVIDERS } from "./academyVideo.js";
+import { parseVideoLink, videoFromRecord, videoRecord, videoInputState, UNRESOLVED_VIDEO_MESSAGE, VIDEO_PROVIDERS } from "./academyVideo.js";
+import { planBulkVideos, leftoverLines, bulkSummary, bulkVideoKey, BULK_VIDEO_MAX, SECTION_LESSON_MAX } from "./academyBulkVideos.js";
 import { blankCourse, hasUnpublishedChanges, courseRuntime, formatRuntime, formatClock } from "./academyDrafts.js";
 import { moveId, outlineRows, moveLessonInOutline, moveLessonToModule, insertLesson, removeLesson, orderCourses, lessonPosition, moveModule, moduleIndexFromSlot, outlineSpan, outlineCanDrop,
   NO_SECTION, isNamedSection, namedSections, topNoSectionId, ensureNoSection, defaultSectionName, addSection, renameSection, removeSectionTo, moveLessonToGroup, describeDrop, dropGroup, moveSectionAmongNamed,
@@ -70,7 +71,7 @@ import { AnchoredMenu, MenuButton } from "./academyMenu.jsx";
 import { useOnline, requireOnline } from "./useOnline.js";
 import {
   useCourseDraft, SaveStatus, RichTextField, LinkList, QuizEditor, AddContentMenu, ContentChoices, SmallDialog, MoveDialog,
-  PublishCheckCtx, usePublishErr, saveErrorText,
+  PublishCheckCtx, usePublishErr, useUnresolvedInput, saveErrorText,
 } from "./academyWorkspaceParts.jsx";
 
 /* ---------------------------------------------------------------- shared ---- */
@@ -468,6 +469,7 @@ function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
   };
 
   if (routeId !== "new" && tax.loaded && !rec && !cat) return <div className="sb-page"><Crumbs R={R} items={[{ label: "Academy", to: "/learn/manage" }, { label: "Not found" }]} /><div className="sb-empty"><p>This category doesn't exist any more. It may have been deleted.</p><AppLink className="sb-btn compact" to="/learn/manage" navigate={R.navigate}>Go to Academy management</AppLink></div></div>;
+  if (routeId !== "new" && tax.error) return <div className="sb-page"><Crumbs R={R} items={[{ label: "Academy", to: "/learn/manage" }, { label: "Category" }]} /><CategoryReadError /></div>;
   if (!f || (routeId !== "new" && !tax.loaded)) return <div className="sb-page"><Skeleton lines={6} /></div>;
   const hidden = id ? (rec?.hidden === true || tax.hidden.includes(id)) : true;
   const label = (f.name || "").trim() || (routeId === "new" ? "New category" : cat?.label || "Category");
@@ -664,7 +666,7 @@ const FOCUS_TARGETS = {
   title: () => ["#cd-title"], category: () => ["#cd-cat"],
 };
 function fixTargets(i, cid) {
-  if (i.item === "details") return ({ title: ["#cd-title"], category: ["#cd-cat"], level: ["#cd-level"], cover: [`#ac-img-cover-${cid}`], outline: [".ac-outadd .ac-addbtn", ".ac-outadd button"] })[i.field] || [];
+  if (i.item === "details") return ({ title: ["#cd-title"], category: ["#cd-cat"], level: ["#cd-level"], cover: [`#ac-img-cover-${cid}`], previewVideo: ["#cd-prev"], outline: [".ac-outadd .ac-addbtn", ".ac-outadd button"] })[i.field] || [];
   const lid = i.item;
   if (i.field === "title") return [`#ls-title-${lid}`];
   if (i.field === "video") return [`#ls-url-${lid}`];
@@ -768,6 +770,15 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
   // publish readiness: errors show per field only once touched or after a publish attempt
   const [attempted, setAttempted] = useState(false);
   const [touched, setTouched] = useState(() => new Set());
+  // fields showing text that isn't stored yet (useUnresolvedInput): "item|field" → issue
+  const [inputIssues, setInputIssues] = useState({});
+  const reportInput = useCallback((it, field, issue) => setInputIssues((m) => {
+    const k = `${it}|${field}`;
+    if (issue) return { ...m, [k]: issue };
+    if (!(k in m)) return m;
+    const { [k]: _gone, ...rest } = m;
+    return rest;
+  }), []);
   const [readyOpen, setReadyOpen] = useState(false);
   const [focusReq, setFocusReq] = useState(() => (focus && FOCUS_TARGETS[focus] ? { sel: FOCUS_TARGETS[focus](cid), n: 1 } : null));
   const uploading = useUploadsInFlight();
@@ -830,7 +841,11 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
   const issueLessons = new Set(prereqIssues.map((i) => i.lessonId));
   const orderIssues = prereqIssues.filter((i) => i.kind === "order");
   const runtime = courseRuntime(ordered);
-  const issues = publishIssues(course, ordered, tax.bootstrap ? null : tax.records.map((r) => r.id));
+  // an unresolved link box replaces the stored-data issue for the same field
+  const issues = [
+    ...publishIssues(course, ordered, tax.bootstrap ? null : tax.records.map((r) => r.id)).filter((i) => !inputIssues[`${i.item}|${i.field}`]),
+    ...Object.values(inputIssues).filter((i) => i.item === "details" || lessons[i.item]),
+  ];
   const catHidden = !!cat && !!cat.hidden;
   const liveCat = liveCourse ? categoryIn(tax.categories, liveCourse.category) : null;
   const liveHidden = liveStatus === "published" && !!liveCat && !!liveCat.hidden;
@@ -883,6 +898,14 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
       store.addLesson(lid, { ...emptyLesson("video", mods.find((m) => m.lessonIds.includes(lid)).id), title: c.meta?.title || "", video: videoRecord(c.parsed), videoMeta: c.meta ? { ...c.meta, id: c.parsed.id } : null }, mods);
     }
     if (ids[0]) select(ids[0]);
+    return ids;
+  };
+  // how many more lessons the section a bulk add lands in can take
+  const bulkRoom = (where) => {
+    const probe = "__probe";
+    const mods = placeNew(currentModules(), probe, { afterId: where.afterId || null, group: where.group ?? null });
+    const host = mods.find((m) => (m.lessonIds || []).includes(probe));
+    return host ? Math.max(0, SECTION_LESSON_MAX - (host.lessonIds.length - 1)) : SECTION_LESSON_MAX;
   };
   /* Sections: add (named, ready to rename), rename, move a lesson between groups, remove. */
   const addSectionNow = () => {
@@ -1177,7 +1200,7 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
     </aside>
   );
 
-  const pubCheck = { issues, attempted, touched };
+  const pubCheck = { issues, attempted, touched, reportInput };
   const markTouched = (e) => { const id = e.target && e.target.id; if (id && !touched.has(id)) setTouched((t) => new Set(t).add(id)); };
   const editor = (
     <main className="ac-wseditor" aria-label={selected ? `Edit ${lessonTitle(selected)}` : "Course details"} onBlurCapture={markTouched}>
@@ -1228,7 +1251,9 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
         return <RemoveSectionDialog section={sec} others={namedSections(cur).filter((m) => m.id !== sec.id)} lessonNames={(sec.lessonIds || []).map((id) => lessonTitle(lessons[id]))}
           onRemove={(dest) => { removeSection(sec.id, dest); setDialog(null); }} onClose={() => setDialog(null)} />;
       })()}
-      {dialog?.kind === "bulk" && <BulkVideoDialog existing={Object.values(lessons).map((l) => l.video?.id).filter(Boolean)} onAdd={(c) => { addVideos(c, { afterId: dialog.afterId, group: dialog.group }); setDialog(null); }} onClose={() => setDialog(null)} />}
+      {dialog?.kind === "bulk" && <BulkVideoDialog existing={Object.values(lessons).map((l) => bulkVideoKey(l.video)).filter(Boolean)} room={bulkRoom(dialog)}
+        onAdd={(c) => { const ids = addVideos(c, { afterId: dialog.afterId, group: dialog.group }); if (ids.length) setDialog((d) => (d && d.kind === "bulk" ? { ...d, afterId: ids[ids.length - 1] } : d)); }}
+        onClose={() => setDialog(null)} />}
       {dialog?.kind === "deps" && (() => {
         const target = lessons[dialog.id];
         const names = dialog.deps.map((id) => `“${lessonTitle(lessons[id])}”`);
@@ -1712,6 +1737,13 @@ function CourseDetailsPane({ course, cid, store, tax, me }) {
   const err = usePublishErr("details");
   const [previewUrl, setPreviewUrl] = useState(course.previewVideo ? (videoFromRecord(course.previewVideo)?.url || "") : "");
   const pv = previewUrl.trim() ? parseVideoLink(previewUrl) : null;
+  useUnresolvedInput("details", "previewVideo", "Preview / trailer video", pv && !pv.ok ? UNRESOLVED_VIDEO_MESSAGE : null);
+  const setPreview = (v) => {
+    setPreviewUrl(v);
+    const s = videoInputState(v, course.previewVideo);
+    if (s.state === "empty") up({ previewVideo: null });
+    else if (s.state === "valid" && s.changed) up({ previewVideo: s.record });
+  };
   return (
     <div className="ac-pane">
       <h2 className="ac-h2">Course details</h2>
@@ -1730,7 +1762,7 @@ function CourseDetailsPane({ course, cid, store, tax, me }) {
           <details className="ac-details"><summary>Additional details</summary>
             <Field id="cd-req" label="Before starting (optional)" hint="One per line, for example gear, accounts or other courses."><textarea id="cd-req" rows={3} value={(course.requirements || []).join("\n")} onChange={(e) => up({ requirements: e.target.value.split("\n") })} /></Field>
             <Field id="cd-prev" label="Preview / trailer video (optional)" hint="Shown on the course page. The first lesson is never used as a trailer automatically.">
-              <input id="cd-prev" type="url" inputMode="url" value={previewUrl} placeholder="https://youtu.be/…" onChange={(e) => { setPreviewUrl(e.target.value); const p = e.target.value.trim() ? parseVideoLink(e.target.value) : null; if (!e.target.value.trim()) up({ previewVideo: null }); else if (p?.ok) up({ previewVideo: videoRecord(p) }); }} />
+              <input id="cd-prev" type="url" inputMode="url" value={previewUrl} placeholder="https://youtu.be/…" onChange={(e) => setPreview(e.target.value)} />
               {pv && !pv.ok && <div className="ac-err" role="alert">{pv.reason}</div>}
             </Field>
             <TopicsField id="cd-topics" value={course.topicIds || []} onChange={(v) => up({ topicIds: v })} legacy={course.topics || []} onLegacyChange={(v) => up({ topics: v })} category={course.category} />
@@ -1881,11 +1913,15 @@ function LessonPane({ lid, lesson, cid, store, autoTitles, onDelete, ordered = [
   const [url, setUrl] = useState(lesson.video ? (videoFromRecord(lesson.video)?.url || "") : "");
   const parsed = url.trim() ? parseVideoLink(url) : null;
   const meta = lesson.videoMeta;
+  const lessonName = (lesson.title || "").trim();
+  useUnresolvedInput(lid, "video", lessonName ? `“${lessonName}” video link` : "Video link", kind === "video" && parsed && !parsed.ok ? UNRESOLVED_VIDEO_MESSAGE : null);
+  // The box keeps what was typed; the stored record changes only for a valid link
+  // that is a different video (a changed Vimeo privacy hash counts) or a cleared box.
   const setVideoUrl = (v) => {
     setUrl(v);
-    const p = v.trim() ? parseVideoLink(v) : null;
-    if (!v.trim()) up({ video: null, videoMeta: null });
-    else if (p?.ok && (!lesson.video || lesson.video.id !== p.id || lesson.video.provider !== p.provider)) up({ video: videoRecord(p), videoMeta: null });
+    const s = videoInputState(v, lesson.video);
+    if (s.state === "empty") up({ video: null, videoMeta: null });
+    else if (s.state === "valid" && s.changed) up({ video: s.record, videoMeta: null });
   };
   // Use the provider's title only as a SUGGESTION: fill an empty title, or replace
   // a title we auto-filled earlier (never one the author typed).
@@ -1953,21 +1989,21 @@ function LessonPane({ lid, lesson, cid, store, autoTitles, onDelete, ordered = [
 }
 
 /* --------------------------------------------------- add multiple videos ---- */
-export function BulkVideoDialog({ existing = [], onAdd, onClose, fetcher = fetchVideoMetadata }) {
+/* `existing`: the course's videos as bulkVideoKey strings; `room`: how many more
+   lessons the target section can take. Nothing pasted is silently dropped
+   (academyBulkVideos.js): links past the batch limit stay in the box after the
+   batch is added, with the ones that need fixing. */
+export function BulkVideoDialog({ existing = [], room = SECTION_LESSON_MAX, onAdd, onClose, fetcher = fetchVideoMetadata }) {
   const [text, setText] = useState("");
   const [cands, setCands] = useState([]);
+  const [plan, setPlan] = useState(null);
+  const [note, setNote] = useState("");
   const run = useRef(0);
   const review = async () => {
     const mine = ++run.current;
-    const seen = new Set(existing.map(String));
-    const list = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 50).map((line, i) => {
-      const p = parseVideoLink(line);
-      if (!p.ok) return { key: "l" + i, line, status: "invalid", reason: p.reason };
-      const k = `${p.provider}:${p.id}`;
-      if (seen.has(p.id) || seen.has(k)) return { key: "l" + i, line, status: "duplicate", reason: "Already in this course or listed above." };
-      seen.add(p.id);
-      return { key: "l" + i, line, status: "valid", parsed: p, meta: null, loading: p.provider !== "gdrive" };
-    });
+    const p = planBulkVideos(text, { existing, room });
+    const list = p.rows.map((r) => (r.status === "valid" ? { ...r, meta: null, loading: r.parsed.provider !== "gdrive" } : r));
+    setPlan(p); setNote("");
     setCands(list);
     for (const c of list) {
       if (c.status !== "valid" || !c.loading) continue;
@@ -1977,17 +2013,32 @@ export function BulkVideoDialog({ existing = [], onAdd, onClose, fetcher = fetch
     }
   };
   const valid = cands.filter((c) => c.status === "valid");
+  const reviewing = !!plan;
+  // Add this batch; if lines are left (past the limit, or needing a fix), go back
+  // to the box with just those — otherwise close.
+  const add = () => {
+    const left = leftoverLines(plan);
+    onAdd(valid);
+    if (!left.length) { onClose(); return; }
+    run.current++;
+    setText(left.join("\n")); setCands([]); setPlan(null);
+    setNote(`Added ${valid.length} video${valid.length === 1 ? "" : "s"}. ${left.length} link${left.length === 1 ? " is" : "s are"} left below: review them to add the next batch, or fix the ones that aren't supported links.`);
+  };
   return (
     <SmallDialog title="Add multiple videos" onClose={onClose} actions={<>
-      <button type="button" className="sb-btn quiet compact" onClick={onClose}>Cancel</button>
-      {cands.length === 0 ? <button type="button" className="sb-btn compact" disabled={!text.trim()} onClick={review}>Review links</button>
-        : <button type="button" className="sb-btn compact" disabled={!valid.length} onClick={() => onAdd(valid)}>Add {valid.length} video{valid.length === 1 ? "" : "s"}</button>}</>}>
-      {cands.length === 0 ? (
-        <Field id="bulk-text" label="Video links, one per line" hint="YouTube, Vimeo or Google Drive. Playlists aren't imported.">
-          <textarea id="bulk-text" rows={8} value={text} onChange={(e) => setText(e.target.value)} autoFocus placeholder={"https://youtu.be/…\nhttps://vimeo.com/…"} />
-        </Field>
+      <button type="button" className="sb-btn quiet compact" onClick={onClose}>{note ? "Done" : "Cancel"}</button>
+      {!reviewing ? <button type="button" className="sb-btn compact" disabled={!text.trim()} onClick={review}>Review links</button>
+        : <button type="button" className="sb-btn compact" disabled={!valid.length} onClick={add}>Add {valid.length} video{valid.length === 1 ? "" : "s"}</button>}</>}>
+      {!reviewing ? (
+        <>
+          {note && <p className="ac-hint" role="status">{note}</p>}
+          <Field id="bulk-text" label="Video links, one per line" hint={`YouTube, Vimeo or Google Drive. Up to ${BULK_VIDEO_MAX} videos at a time; playlists aren't imported.`}>
+            <textarea id="bulk-text" rows={8} value={text} onChange={(e) => setText(e.target.value)} autoFocus placeholder={"https://youtu.be/…\nhttps://vimeo.com/…"} />
+          </Field>
+        </>
       ) : (
         <>
+          <p className="ac-hint" role="status" data-testid="bulk-summary">{bulkSummary(plan)}</p>
           <SortableList className="ac-bulklist" items={cands.map((c) => ({ ...c, id: c.key }))} getLabel={(c) => c.meta?.title || c.line} canDrag={(c) => c.status === "valid"}
             onMove={(key, to) => { const ids = moveId(cands.map((c) => c.key), key, to); setCands(ids.map((k) => cands.find((c) => c.key === k))); }}
             renderItem={(c, { handle }) => (
@@ -1998,7 +2049,7 @@ export function BulkVideoDialog({ existing = [], onAdd, onClose, fetcher = fetch
                 <button type="button" className="ac-iconbtn" aria-label={`Remove ${c.meta?.title || c.line}`} onClick={() => setCands((xs) => xs.filter((x) => x.key !== c.key))}><TrashIcon className="hi hi-xs" aria-hidden="true" /></button>
               </div>
             )} />
-          <button type="button" className="ac-link" onClick={() => setCands([])}>Edit the list</button>
+          <button type="button" className="ac-link" onClick={() => { run.current++; setCands([]); setPlan(null); }}>Edit the list</button>
         </>
       )}
     </SmallDialog>

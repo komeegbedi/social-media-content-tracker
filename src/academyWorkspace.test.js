@@ -327,3 +327,17 @@ test("courseTimeFacts: video time and reading estimates stay separate; unknowns 
   assert.deepEqual(f.required, ["~10 min reading & exercises"]);
   assert.equal(f.bonus, "1 bonus lesson: 2 min of video");
 });
+
+test("runtime: rounded once, so minutes are always 0–59 (never “1 h 60 min”)", () => {
+  assert.equal(formatRuntime(0), "");
+  assert.equal(formatRuntime(29), "29 s");                 // under half a minute
+  assert.equal(formatRuntime(45), "1 min");
+  assert.equal(formatRuntime(60), "1 min");
+  assert.equal(formatRuntime(3599), "1 h");                // was "60 min"
+  assert.equal(formatRuntime(3600), "1 h");
+  assert.equal(formatRuntime(7199), "2 h");                // was "1 h 60 min"
+  assert.equal(formatRuntime(7200), "2 h");
+  assert.equal(formatRuntime(3600 + 89), "1 h 1 min");
+  for (const bad of [undefined, null, "abc", NaN, Infinity, -1, -3600]) assert.equal(formatRuntime(bad), "", String(bad));
+  for (const bad of [NaN, Infinity, -65]) assert.equal(formatClock(bad), "", String(bad));
+});

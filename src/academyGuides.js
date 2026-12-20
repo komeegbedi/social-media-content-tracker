@@ -4,6 +4,7 @@
    learners read. Publishing copies GUIDE_CONTENT_FIELDS verbatim from the draft
    (the rules require the published fields to equal the draft being published). */
 import { isValidVideoRecord } from "./academyVideo.js";
+import { TEXT_LIMIT, isTextTooLong } from "./academyTextLimit.js";
 
 export const GUIDE_CONTENT_FIELDS = ["title", "category", "topics", "topicIds", "video", "videoMeta", "thumbMode", "body", "resources", "thumb", "durationMinutes", "mdVersion"];
 
@@ -28,7 +29,7 @@ export function guidePublishIssues(g, categoryIds) {
   if (!g.category || (categoryIds && !categoryIds.includes(g.category))) add({ key: "category", kind: "missing", field: "category", label: "Category", message: "Choose a category.", fix: "Choose category" });
   if (g.video && !isValidVideoRecord(g.video)) add({ key: "video", kind: "missing", field: "video", label: "Video link", message: "Use a YouTube, Vimeo or Google Drive link.", fix: "Fix link" });
   else if (!g.video && !String(g.body || "").trim()) add({ key: "content", kind: "missing", field: "content", label: "Content", message: "Add a video link or some text.", fix: "Add content" });
-  if (String(g.body || "").length > 20000) add({ key: "body-long", kind: "missing", field: "body", label: "Text", message: "Shorten the text to 20,000 characters or fewer.", fix: "Shorten" });
+  if (isTextTooLong(g.body)) add({ key: "body-long", kind: "missing", field: "body", label: "Text", message: `Shorten the text to ${TEXT_LIMIT.toLocaleString("en")} characters or fewer.`, fix: "Shorten" });
   return out;
 }
 export const guideHasChanges = (head) => !!head && Number(head.rev || 0) > Number(head.publishedRev || 0);

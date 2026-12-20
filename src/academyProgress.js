@@ -1,4 +1,5 @@
 import { isValidVideoRecord } from "./academyVideo.js";
+import { TEXT_LIMIT, isTextTooLong } from "./academyTextLimit.js";
 /* IFC Creative Academy — domain logic for courses, lessons, progress and quiz
    completion (pure, DOM/Firebase-free; mirrored by functions/academyScoring.js
    for the server side). Everything here is (data) -> value.
@@ -748,9 +749,10 @@ export function continueLearningCombined({ courseEntries = [], pathEntries = [] 
    required quiz without one could never be passed). A quiz with no questions
    is treated as no quiz everywhere. A video lesson needs its video link. */
 /* The server's limit for formatted text (course about, lesson description,
-   resource text) — firestore.rules refuses longer drafts and published copies. */
-export const TEXT_LIMIT = 20000;
-const tooLong = (v) => String(v || "").length > TEXT_LIMIT;
+   resource text) — firestore.rules refuses longer drafts and published copies.
+   Defined once in academyTextLimit.js. */
+export { TEXT_LIMIT };
+const tooLong = isTextTooLong;
 export function publishIssues(course, lessons, categoryIds = null) {
   const out = [];
   const add = (x) => out.push({ blocker: x.message, ...x });
@@ -806,8 +808,8 @@ export function toMs(v) {
 }
 
 export const formatDuration = (minutes) => {
-  const m = Math.round(Number(minutes) || 0);
-  if (!m) return "";
+  const m = Math.round(Number(minutes));
+  if (!Number.isFinite(m) || m <= 0) return "";
   if (m < 60) return `${m} min`;
   const h = Math.floor(m / 60), r = m % 60;
   return r ? `${h} h ${r} min` : `${h} h`;
