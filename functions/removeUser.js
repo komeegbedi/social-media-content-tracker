@@ -1,8 +1,10 @@
 /* Admin-only callable: remove a team member via the durable removal saga.
-   Reversible (Auth disabled, profile tombstoned — never permanently deleted),
-   idempotent, and resumable after a crash. All authorization is re-verified
+   Nothing is permanently deleted (the Auth account is disabled, the profile is
+   tombstoned), but there is no restore feature: bringing someone back is a manual
+   re-onboarding, and the audit event records restorationAvailable: false.
+   Idempotent and resumable after a crash. All authorization is re-verified
    server-side; nothing from the client is trusted except the target uid and the
-   task-reassignment policy (used by 4B). */
+   task-reassignment policy (re-checked when the tasks are detached). */
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { logger } = require("firebase-functions/v2");
 const { getAuth } = require("firebase-admin/auth");
@@ -10,7 +12,7 @@ const { db, FieldValue } = require("./lib");
 const { removalOpId, validateCaller, validateTarget, runRemoval } = require("./removalSaga");
 const { validatePolicy } = require("./taskDetach");
 
-// Reversibly disable the Auth account (never delete). A missing Auth account is
+// Disable the Auth account (never delete it). A missing Auth account is
 // treated as already-disabled so a Firestore-only profile can still be removed.
 async function disableAuthUser(uid) {
   try { await getAuth().updateUser(uid, { disabled: true }); }

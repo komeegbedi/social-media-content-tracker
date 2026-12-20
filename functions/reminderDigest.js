@@ -12,6 +12,12 @@
    separate flush sends every pending digest (across runs, so a crash never loses
    one) idempotently — sendDigestEmail is keyed by `reminderdigest_{uid}_{day}`
    and the emailDeliveries ledger, so it can never send twice.
+
+   Lifecycle of reminderDigests/{uid}_{day}: "pending" (items enqueued) → the
+   flush re-checks the recipient (eligible, email on, reminders on) and drops
+   tasks trashed or Posted since → "skipped" (with a note: nothing to send or not
+   allowed) or "sent" (a terminal send outcome); a retryable outcome stays
+   "pending" for the next run.
    =================================================================== */
 const { db, FieldValue, prefsAllow, emailAllow } = require("./lib");
 const { recipientEligible } = require("./notificationPolicy");
@@ -27,9 +33,11 @@ function dedupeDigestItems(items) {
 }
 
 // Durably record a reminder's email requirement. Idempotent via arrayUnion, so a
-// reclaimed instance re-enqueuing the identical item is a no-op. A digest that was
-// already sent is left "sent" — a resend would be a no-op anyway (idempotency key),
-// but we avoid the churn.
+// reclaimed instance re-enqueuing the identical item is a no-op. There is one
+// digest email per person per day: an item added after that day's digest was sent
+// sets the doc back to "pending", but the next flush's send is de-duplicated by the
+// digest's idempotency key (already-sent), so the late item is NOT emailed (it was
+// still delivered in-app / by push) and the doc returns to "sent".
 async function enqueueDigestItem(uid, day, item) {
   const ref = db.collection("reminderDigests").doc(digestId(uid, day));
   await ref.set({

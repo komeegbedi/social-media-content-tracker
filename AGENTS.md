@@ -56,7 +56,7 @@ Admin SDK, which bypasses rules (SECURITY.md §1).
 | Path | Purpose |
 |---|---|
 | `src/App.jsx` | App shell and most screens |
-| `src/data.js` | Pure business logic (workflow, permissions, assignment, capacity), mirrored by rules. `grep` treats it as binary: use `grep -a` |
+| `src/data.js` | Pure business logic (workflow, permissions, assignment, capacity), mirrored by rules |
 | `src/workflowTransition.js` | `planTransition`, the transactional status-transition planner |
 | `src/taskEdit.js`, `src/taskFieldSave.js` | Admin editor save planner; per-field production saves (links, blocker) |
 | `src/notificationPolicy.js` | Notification eligibility; mirrored by `functions/notificationPolicy.js` |
@@ -216,7 +216,7 @@ outcome) is an **administrative override**, available only through the
 - [ ] Navigation via `useNav()`; overlays are URL params; unsaved-edit guards kept.
 - [ ] Accessibility (labels, focus trap/restore, keyboard, reduced motion, contrast in light and dark) and 390 px mobile layout.
 - [ ] No needless re-renders of large lists.
-- [ ] Dates: workflow and reminders use `America/Winnipeg`; email quota periods are UTC; date-only strings aren't misparsed.
+- [ ] Dates: server schedules and reminders use `America/Winnipeg` (`TZ` in `functions/lib.js`); the client's "today" and days-to-due use the device's zone (`today`, `daysTo` in `src/data.js`); email quota periods are UTC; date-only strings aren't misparsed (`src/dateFormat.js`).
 
 ## 6. Backend and Firebase checklist
 
@@ -330,16 +330,9 @@ Release reference, only when authorized:
 
 ## 11. Known documentation discrepancies
 
-Verified when this file was written; fix them when touching the area.
+None known: every entry listed here was corrected and the list was re-checked
+against the code on 2026-12-20. When you find a new one, add a row and fix it
+when you touch that area.
 
 | Source | Says | Implementation |
 |---|---|---|
-| `firestore.rules` Academy header comment; `docs/academy.md` role table | Editor = admin or the course's `instructorUid` | Global role: admin or `academyEditor` (`isAcademyEditor` in `firestore.rules`) |
-| `README.md` Testing section | `npm run build` is the "compile/lint gate" | Vite build only; no linter |
-| `README.md` Testing section | `test:headers` is a security-header check | Checks cache headers, routing and served bytes |
-| `README.md` Notification backend section | Push and email are "opt-in" | On unless disabled (`pushAllow`, `emailAllow` in `functions/lib.js`) |
-| `README.md` Testing section | Under the emulator the test-email callable sends for real | All email, including the test email, is skipped unless `EMAIL_FORCE_SEND=true` (`_deliver` in `functions/emailService.js`) |
-| `README.md` | Role table, collection list, test counts | Omit `academyEditor` and the Academy collections; counts are stale |
-| `functions/emailQuota.js` header | Daily safety limit 250 | Default 90 (`RESEND_DAILY_SAFETY_LIMIT`) |
-| `docs/incident-resend-usage.md` | The remediation is not implemented; provider usage shows "Unavailable" | The remediation has shipped, with a validated "last observed" usage display (`functions/resendObservationV1.js`) |
-| `functions/removeUser.js` header | Removal is "Reversible" | The audit event records `restorationAvailable: false` |

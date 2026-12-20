@@ -37,7 +37,11 @@ const PURPOSE_DOC = "purposeVideo";
 /* ---- generic listeners ---------------------------------------------------- */
 /* Shared, lingering subscription (academyCache.js): `key` null = disabled. The
    first render after a revisit returns the last known state at once (no
-   skeleton flash), and the live listener keeps it current. */
+   skeleton flash), and the live listener keeps it current.
+   `loaded` means the first snapshot arrived — with Firestore's persistent cache
+   that can be the device's local copy, not a server confirmation. Anything that
+   decides whether to delete or overwrite reads the server instead
+   (getDocFromServer / getDocsFromServer, or a transaction). */
 function useShared(key, start, initial) {
   // the session generation is part of the identity: after a sign-out / account
   // or role change, readers re-subscribe under the new session
@@ -236,7 +240,9 @@ export async function categoryReferences(categoryId) {
    The plan is run item by item with the services below; the server locks the
    category first (re-checking against what was reviewed) and deletes the
    record last, only once nothing is filed under it (functions/
-   academyCategoryDeletion.js + the rules' categoryLocked()). */
+   academyCategoryDeletion.js + the rules' categoryLocked()).
+   categoryContents reads may be answered from the local cache: it builds the
+   review only, and the server's lock compares the review with its own reads. */
 export async function categoryContents(catId) {
   const ids = categoryIdsFor(catId);
   const q = (c) => getDocs(query(collection(db, c), where("category", "in", ids)));
