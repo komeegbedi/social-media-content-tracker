@@ -170,7 +170,7 @@ outcome) is an **administrative override**, available only through the
 
 ### 4.3 Account lifecycle
 
-- New sign-ups self-create a pending member profile; an admin approves them and sets privilege flags.
+- New sign-ups self-create a pending member profile; an admin approves them and sets privilege flags. The editor writes only changed fields, in a transaction that refuses conflicting, removed or no-longer-pending profiles (`src/userEdit.js`). Rejecting a registration uses the same `removeUser` removal as below; no client may delete a profile (`firestore.rules`).
 - `disabled == true` denies nearly all access, with listed self-service exceptions (SECURITY.md §2).
 - Removal (`removeUser` → `functions/removalSaga.js`), phased and resumable:
   1. tombstone the profile;

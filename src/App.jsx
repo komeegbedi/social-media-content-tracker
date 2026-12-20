@@ -8,7 +8,7 @@ import {
   signInWithPopup, updateProfile, sendPasswordResetEmail,
 } from "firebase/auth";
 import {
-  collection, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, addDoc, onSnapshot, serverTimestamp, runTransaction, deleteField,
+  collection, doc, getDoc, getDocs, setDoc, updateDoc, addDoc, onSnapshot, serverTimestamp, runTransaction, deleteField,
 } from "firebase/firestore";
 import { auth, db, googleProvider, callFunction } from "./firebase";
 import {
@@ -40,7 +40,8 @@ import {
 import { upcomingEvents, searchEvents, isoDate, seriesFromDoc, seriesCadenceLabel, nextOccurrences } from "./events";
 import { planTransition, workflowCapability, retryTransitionOnce } from "./workflowTransition";
 import { editorSnapshot, planTaskEdit, acceptTheirs, EDITOR_FIELD_LABELS } from "./taskEdit.js";
-import { initFieldState, reconcileFieldState, editField, planFieldSave, settleFieldSave, pendingLinkEdits, linkView,
+import { userForm, userPayload, planUserSave, userSaveErrorText } from "./userEdit.js";
+import { initFieldState, reconcileFieldState, editField, planFieldSave, settleFieldSave, saveConfirmed, hasUnsavedFieldEdits, pendingLinkEdits, linkView,
   markLinksSaved, classifySaveError, SAVE_ERROR_TEXT, LINK_KEYS } from "./taskFieldSave.js";
 import { useNotifications, NOTIF_META, NOTIF_FALLBACK, PREF_TYPES, NOTIF_SECTIONS, effectivePrefs, timeAgo } from "./notifications";
 import { NOTIF_PRIMARY, NOTIF_MORE, filterNotifications } from "./notifFilters";
@@ -1860,16 +1861,27 @@ function Board({ profile, isAdmin }) {
   };
 
   /* ---- user writes ---- */
-  const saveUser = async (u) => {
-    const { id, ...rest } = u;
-    await withFeedback(updateDoc(doc(db, "users", id), rest), "Team member updated", "Saving…");
+  // Edit / approve a profile: only the changed fields, checked against the CURRENT profile in
+  // a transaction (src/userEdit.js). Throws a coded error the editor shows; the editor stays
+  // open with everything typed until the save is confirmed.
+  const saveUserProfile = async (id, { baseline, payload, approve = false }) => {
+    const activeAdmins = (users || []).filter((x) => x.role === "admin" && x.status === "approved" && x.disabled !== true).length;
+    const res = await runTransaction(db, async (tx) => {
+      const ref = doc(db, "users", id);
+      const snap = await tx.get(ref);
+      const plan = planUserSave({ current: snap.exists() ? snap.data() : null, baseline, payload, approve, activeAdmins });
+      if (!plan.ok) throw Object.assign(new Error(plan.message), { code: plan.code });
+      const write = approve ? { ...plan.patch, status: "approved" } : plan.patch;
+      if (Object.keys(write).length) tx.update(ref, write);
+      return { changed: Object.keys(write).length > 0 };
+    });
     setEditUser(null);
+    flashBanner(approve ? "Member approved" : res.changed ? "Team member updated" : "No changes to save", "ok");
   };
-  const approveUser = async (u) => {
-    await withFeedback(updateDoc(doc(db, "users", u.id), { ...u, status: "approved" }), "Member approved", "Approving…");
-    setEditUser(null);
-  };
-  const removeUser = (id) => withFeedback(deleteDoc(doc(db, "users", id)), "Removed from team", "Removing…");
+  // Rejecting a registration goes through the same server removal as removing a member
+  // (removeUser callable: profile tombstoned, sign-in disabled, audited); the client never
+  // deletes a profile itself.
+  const rejectUser = (id) => withFeedback(callFunction("removeUser", { targetUid: id, policy: { mode: "unassign" } }), "Registration rejected", "Rejecting…").catch(() => {});
   // Team removal: runs the server-side removal saga (tombstone + Auth DISABLE +
   // chunked task detachment + audit). The client never mutates tasks or deletes the
   // profile directly — that's all trusted backend work. NOTE: this is recoverable in
@@ -2025,7 +2037,7 @@ function Board({ profile, isAdmin }) {
                   <Admin me={me} users={allUsers} tasks={activeTasks} trashed={trashedTasks(tasks)} teamUsers={users} issues={issues} eventSeries={eventSeries}
                     secReq={adminSecReq} focusUser={nav.user}
                     onEditUser={setEditUser} onEditTask={setEditTask}
-                    onDeleteUser={removeUser} onRemoveUser={removeUserWithTasks} onDeleteTask={moveToTrash} onRestoreTask={restoreTask}
+                    onDeleteUser={rejectUser} onRemoveUser={removeUserWithTasks} onDeleteTask={moveToTrash} onRestoreTask={restoreTask}
                     onDuplicateTask={duplicateTask} onOpenTask={setOpenId}
                     onAutoAll={autoAll} onAutoOne={autoOne} onImport={importTasks} onResolveIssue={resolveIssue}
                     onAssignSuggested={assignSuggested} onNewForEvent={newForEvent} />
@@ -2157,8 +2169,9 @@ function Board({ profile, isAdmin }) {
           ACTIVE tasks only: a trashed task must never open in Edit mode, and the
           editor's workload/capacity/recommendations must exclude trashed content.
           A non-"new" id with no active match (trashed or missing) renders nothing —
-          the route can't reach an editable Trash editor. */}
-      {editTask==="new" ? (
+          the route can't reach an editable Trash editor. Only admins create or edit
+          content (firestore.rules), so for anyone else a ?compose / ?edit link opens nothing. */}
+      {!isAdmin ? null : editTask==="new" ? (
         <TaskEditor task={null} prefill={editPrefill} users={users} allTasks={activeTasks}
           defaultReminders={notifSettings?.defaultReminders}
           onClose={()=>setEditTask(null)}
@@ -2171,7 +2184,7 @@ function Board({ profile, isAdmin }) {
       ))}
       {editUser && (
         <UserEditor user={editUser} onClose={()=>setEditUser(null)}
-          onSave={saveUser} onApprove={approveUser} />
+          onSave={(edit)=>saveUserProfile(editUser.id, edit)} onApprove={(edit)=>saveUserProfile(editUser.id, { ...edit, approve: true })} />
       )}
       {showReport && <ReportIssue onClose={()=>setShowReport(false)} />}
     </div>
@@ -3634,7 +3647,7 @@ function CommentText({ c, users }) {
     : <span key={i}>{s.text}</span>);
 }
 
-function TaskDetail({ task, me, isAdmin, isQA, users, focus, highlightComment, onClose, onStatus, onAction, onApprove, onAdminOverride, onLinkField, onRequestChanges, onBlocked, onComment, onReact, onEdit, onDuplicate, onDelete, onSaved, onSaveError }) {
+export function TaskDetail({ task, me, isAdmin, isQA, users, focus, highlightComment, onClose, onStatus, onAction, onApprove, onAdminOverride, onLinkField, onRequestChanges, onBlocked, onComment, onReact, onEdit, onDuplicate, onDelete, onSaved, onSaveError }) {
   const [confirmDel, setConfirmDel] = useState(false);   // admin delete confirmation
   // Escape closes the detail overlay — but not while the delete confirmation is
   // up (that alertdialog handles its own Escape first).
@@ -3700,7 +3713,10 @@ function TaskDetail({ task, me, isAdmin, isQA, users, focus, highlightComment, o
   // EVERY exit path: the route-aware guard below (scrim / ✕ / Back / other route
   // all navigate, so the blocker catches them) and the Approve gate.
   const draftDirty = askChanges && qaDirty;
-  const { leaveGuard: qaLeaveGuard } = useUnsavedRouteGuard(draftDirty);
+  // Link / "Waiting on" edits not yet saved (or refused) are protected by the same guard:
+  // ✕, the scrim, Escape, Back and opening another task all navigate, so it asks first.
+  const fieldsUnsaved = hasUnsavedFieldEdits(fields, task);
+  const { leaveGuard: qaLeaveGuard } = useUnsavedRouteGuard(draftDirty || fieldsUnsaved);
   // Toggling "Request changes" closed with a draft asks first; opening is free.
   const toggleAskChanges = () => {
     if (draftDirty) { setConfirmDiscardNote(true); return; }
@@ -3744,7 +3760,8 @@ function TaskDetail({ task, me, isAdmin, isQA, users, focus, highlightComment, o
     try {
       await (field === "blockedOn" ? onBlocked(plan.value) : onLinkField(field.slice("links.".length), plan.value));
       if (mountedRef.current) setFields(settleFieldSave(fieldsRef.current, field, plan.seq, true));
-      if (mountedRef.current && fieldsRef.current[field].seq === plan.seq) flashSaved();
+      // Only when this save is the field's latest and the field still shows what was written.
+      if (mountedRef.current && saveConfirmed(fieldsRef.current, field, plan.seq, plan.value)) flashSaved();
     } catch (e) {
       if (mountedRef.current) setFields(settleFieldSave(fieldsRef.current, field, plan.seq, false, classifySaveError(e)));
       else onSaveError && onSaveError(e);   // closed meanwhile (e.g. moved to Trash): still reported
@@ -4799,16 +4816,13 @@ function AddCrew({ users, allTasks, onAdd }) {
 /* ===================================================================
    USER EDITOR (edit / approve)
    =================================================================== */
-function UserEditor({ user, onClose, onSave, onApprove }) {
+export function UserEditor({ user, onClose, onSave, onApprove }) {
   const isPending = user.status === "pending";
-  const [f, setF] = useState({
-    skills: user.skills||[], location: user.location||[], role: user.role||"member",
-    deprioritize: !!user.deprioritize, limited: !!user.limited, manualSchedule: !!user.manualSchedule,
-    qa: !!user.qa, captions: !!user.captions, name: user.name||"",
-    departments: userDepartments(user), lead: !!user.lead,   // #3 — multiple departments
-    academyEditor: !!user.academyEditor,                     // Creative Academy editor (courses, guides, paths)
-    available: user.available !== false,                     // #4 — available for assignment (default on)
-  });
+  // The form as opened (src/userEdit.js userForm): also the baseline a save is checked against.
+  const [baseline] = useState(() => userForm(user));
+  const [f, setF] = useState(baseline);
+  const [busy, setBusy] = useState(false);           // a save / approval in flight
+  const [saveErr, setSaveErr] = useState("");
   const [resetMsg, setResetMsg] = useState("");
   const set = (k,v)=>setF(p=>({...p,[k]:v}));
   const toggleSkill = (s)=>set("skills", f.skills.includes(s)?f.skills.filter(x=>x!==s):[...f.skills,s]);
@@ -4832,10 +4846,14 @@ function UserEditor({ user, onClose, onSave, onApprove }) {
 
   // Enforce the QA invariant on the way out, whatever the form state: a reviewer
   // carries no production attributes. (Also enforced in firestore.rules.)
-  const payload = () => f.qa
-    ? { id:user.id, ...f, skills:[], location:[], departments:[QA_DEPARTMENT],
-        available:false, captions:false, deprioritize:false, limited:false, manualSchedule:false }
-    : { id:user.id, ...f };
+  const payload = () => userPayload(f);
+  // One submit at a time; on failure the editor stays open with everything typed and says why.
+  const submit = async (fn) => {
+    if (busy) return;
+    setBusy(true); setSaveErr("");
+    try { await fn({ baseline, payload: payload() }); }
+    catch (e) { setSaveErr(userSaveErrorText(e)); setBusy(false); }
+  };
   const reset = async () => {
     try { await sendPasswordResetEmail(auth, user.email); setResetMsg("Reset email sent to "+user.email); }
     catch { setResetMsg("Couldn't send reset email."); }
@@ -4921,9 +4939,10 @@ function UserEditor({ user, onClose, onSave, onApprove }) {
           </div>
           </>)}
 
+          {saveErr && <div className="sb-fielderr" role="alert">{saveErr}</div>}
           {isPending
-            ? <button className="sb-btn green" disabled={!valid} onClick={()=>onApprove(payload())}>Approve &amp; let in</button>
-            : <button className="sb-btn" disabled={!valid} onClick={()=>onSave(payload())}>Save changes</button>}
+            ? <button className="sb-btn green" disabled={!valid || busy} aria-busy={busy} onClick={()=>submit(onApprove)}>{busy ? "Approving…" : <>Approve &amp; let in</>}</button>
+            : <button className="sb-btn" disabled={!valid || busy} aria-busy={busy} onClick={()=>submit(onSave)}>{busy ? "Saving…" : "Save changes"}</button>}
 
           {!isPending && <>
             <button className="sb-btn ghost" style={{marginTop:9}} onClick={reset}>Send password reset email</button>

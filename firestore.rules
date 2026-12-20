@@ -349,7 +349,9 @@ service cloud.firestore {
       allow update: if (isAdmin() && qaInvariantOk(request.resource.data))
         || (signedIn() && request.auth.uid == uid
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['notifPrefs', 'appearance']));
-      allow delete: if isAdmin();
+      // Profiles are never deleted by a client: removing a member and rejecting a
+      // registration both go through the removeUser callable (tombstone + audit).
+      allow delete: if false;
 
       // Web-push device tokens: a user manages only their own.
       match /fcmTokens/{token} {
