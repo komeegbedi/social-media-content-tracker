@@ -125,7 +125,7 @@ Update this file in the same change as any security-relevant behavior change.
 
 **Verified safeguards**
 - Default deny. Paths without a `match` (for example `academyLearnerMedia`) are inaccessible to clients. Server-owned collections are `allow write: if false`: `auditEvents`, `emailDeliveries`, `systemUsage`, `adminDiagnostics`, `reminderInstances`, `reminderDigests`, `adminOps`, `courseDraftChecks`; `notifications` create/delete; `quizAttempts` create/update.
-- Clients can't hard-delete `tasks`, `eventSeries`, `academyCategories` or `auditEvents`. Admin SDK code isn't bound by this.
+- Clients can't hard-delete `tasks`, `users` profiles, `eventSeries`, `academyCategories` or `auditEvents`. Removing a member and rejecting a registration both go through the `removeUser` callable. Admin SDK code isn't bound by this.
 - Field allowlists (`keys().hasOnly`, `diff().affectedKeys().hasOnly`), type checks and size limits on user-writable documents; `== request.time` for client timestamps.
 - Workflow, attribution and required links are enforced in rules (AGENTS.md §4.1).
 - The task-update rule resolves the caller's profile once (`p*` helpers) and uses mutually exclusive trash branches, to stay within the evaluation budget.
@@ -326,6 +326,7 @@ cell is covered by an existing test; a cell the code doesn't meet is a finding.
 | Comment on an active task (own uid) | D | D | A | A | A | A | A | A | D |
 | Update own `notifPrefs` / `appearance` | D | A | A | A | A | A | A | A | A* |
 | Change privilege fields | D | D | D | D | D | D | A | A | D |
+| Delete a profile (client) | D | D | D | D | D | D | D | D | D |
 | Write server-owned collections | D | D | D | D | D | D | D | D | D |
 
 \*One of the self-service exceptions listed in §2.

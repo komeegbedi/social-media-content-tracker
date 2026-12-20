@@ -241,8 +241,8 @@ outcome) is an **administrative override**, available only through the
 |---|---|---|
 | `npm run build` | `vite build` (bundling only; there is no lint or type-check step) | no |
 | `npm test` | Node unit tests in `src/` | no |
-| `npm run test:ui` | Vitest + jsdom component tests | no |
-| `npm run test:functions` | Node unit tests in `functions/`, plus a syntax check of `functions/index.js` | no |
+| `npm run test:ui` | Vitest + jsdom component tests. Needs no `.env`: `vitest.config.js` sets a synthetic `demo-*` config on a closed loopback port and ignores `.env` files, and `src/test-setup.js` refuses non-loopback network requests | no |
+| `npm run test:functions` | Node unit tests in `functions/`, plus a syntax check of `functions/index.js`. Functions target Node 22; for runtime parity run it with a Node 22 binary first on `PATH` for that command | no |
 | `npm run test:emulator` | `test/` suites (top level only) on a throwaway Firestore emulator | yes |
 | `npm run test:academy` | Academy Firestore rules + Storage rules (Firestore + Storage emulators) | yes |
 | `npm run test:trigger` | Mention trigger end to end | yes |
