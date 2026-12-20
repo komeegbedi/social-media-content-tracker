@@ -361,7 +361,7 @@ export function GuideWorkspace({ me, id: routeId, categoryParam = "", pathCtx = 
           const r = await deleteGuideHard(me, gid);
           leaveGuard.release();
           const dest = cat && tax.records.some((x) => x.id === cat.id) ? learnManagePath({ view: "category", id: cat.id }) : "/learn/manage";
-          R.navigate(dest, { replace: true, state: { flash: `Deleted the resource “${title}”.${r.pendingCleared ? "" : " Some image clean-up is still pending."}` } });
+          R.navigate(dest, { replace: true, state: { flash: `Deleted the resource “${title}”.${r.pendingCleared ? "" : " Some clean-up couldn't be finished, so a few unused files may be left behind."}` } });
         }} onClose={() => setDialog(null)} />}
     </div>
   );

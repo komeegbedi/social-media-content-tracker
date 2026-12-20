@@ -293,6 +293,22 @@ function WorkspaceHome({ me, R }) {
   const undo = useUndo();
   const pending = usePendingCleanup(admin);
   const [retrying, setRetrying] = useState(null);
+  const [retryNote, setRetryNote] = useState(null);   // { id, text } — the last retry's outcome
+  const retryCleanup = async (id, e) => {
+    setRetrying(id); setRetryNote(null);
+    try {
+      requireOnline();
+      const r = await deleteCourseHard(me, id, e);
+      if (!r.pendingCleared) {
+        setRetryNote({ id, text: r.unverifiedImages?.length
+          ? "Couldn't confirm that some images are unused, so they were kept for now. Try again later."
+          : "Some clean-up still couldn't be finished. Try again later." });
+      }
+    } catch (err) {
+      setRetryNote({ id, text: `Couldn't retry the clean-up${err?.message ? `: ${err.message.replace(/\.$/, "")}` : ""}.` });
+    }
+    setRetrying(null);
+  };
   const observed = useMemo(() => tax.categories.map((c) => c.id), [tax.categories]);
   const observedRef = useRef(observed); observedRef.current = observed;
   const order = useReorder(observed, (ids) => reorderCategories(me, ids));
@@ -317,7 +333,8 @@ function WorkspaceHome({ me, R }) {
       {pendingList.length > 0 && (
         <div className="ac-blockers" role="status"><b>Unfinished clean-up after deleting {pendingList.length === 1 ? "a course" : `${pendingList.length} courses`}.</b>
           <ul>{pendingList.map(([id, e]) => <li key={id}><ExclamationTriangleIcon className="hi hi-sm" aria-hidden="true" />{e.title || "Deleted course"}
-            <BusyButton className="sb-btn quiet compact" busy={retrying === id} onClick={async () => { setRetrying(id); try { await deleteCourseHard(me, id, e); } catch {} setRetrying(null); }}>Retry clean-up</BusyButton></li>)}</ul></div>
+            <BusyButton className="sb-btn quiet compact" busy={retrying === id} onClick={() => retryCleanup(id, e)}>Retry clean-up</BusyButton>
+            {retryNote?.id === id && <span className="ac-fielderr" role="alert">{retryNote.text}</span>}</li>)}</ul></div>
       )}
       {setupDone && !tax.bootstrap && <p className="ac-done" role="status"><CheckCircleIcon className="hi hi-sm" aria-hidden="true" />{setupDone}</p>}
       {tax.error ? <CategoryReadError />
@@ -378,28 +395,31 @@ function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
   }, [rec, routeId, f]);
 
   // Create the record (private, hidden) once — on a name, a cover, or "Add course".
+  // Reads the id from the ref (not this render's state): a save timer scheduled before the
+  // create finished must find the new id, never create a second category.
   const ensure = useCallback(async () => {
-    if (id) return id;
+    if (idRef.current) return idRef.current;
     if (creating.current) return creating.current;
     const name = (fRef.current?.name || "").trim();
     const newId = newCategoryId(name || "category");
-    creating.current = createCategoryDraft(me, newId, { name: name || "Untitled category", description: fRef.current?.description || "", short: fRef.current?.short || "", order: tax.categories.length }, tax.hidden)
+    creating.current = createCategoryDraft(me, newId, { name: name || "Untitled category", description: fRef.current?.description || "", short: fRef.current?.short || "", order: tax.categories.length })
       .then(() => { idRef.current = newId; onCreated?.(newId); setId(newId); R.replace(learnManagePath({ view: "category", id: newId })); return newId; })
       .finally(() => { creating.current = null; });
     return creating.current;
-  }, [id, me, tax.categories.length, tax.hidden, R]);
+  }, [me, tax.categories.length, R]);
 
   const persist = useCallback(async () => {
     const cur = fRef.current; if (!cur) return;
-    if (!id && !cur.name.trim()) { setSave({ state: "idle" }); return; }       // nothing to keep yet
+    if (!idRef.current && !cur.name.trim()) { setSave({ state: "idle" }); return; }       // nothing to keep yet
     setSave({ state: "saving" });
     try {
       const cid = await ensure();
       await updateCategory(me, cid, { name: cur.name.trim() || "Untitled category", description: cur.description, short: cur.short.trim() });
       setSave({ state: "saved" });
     } catch (e) { setSave({ state: "error", message: e?.message || "Couldn't save." }); }
-  }, [ensure, id, me]);
-  const set = (patch) => { setF((x) => ({ ...x, ...patch })); setSave({ state: "pending" }); clearTimeout(timer.current); timer.current = setTimeout(() => { timer.current = 0; persist(); }, 700); };
+  }, [ensure, me]);
+  // The timer runs the LATEST persist (never one captured before the category existed).
+  const set = (patch) => { setF((x) => ({ ...x, ...patch })); setSave({ state: "pending" }); clearTimeout(timer.current); timer.current = setTimeout(() => { timer.current = 0; persistRef.current(); }, 700); };
   const persistRef = useRef(persist); persistRef.current = persist;
   // leaving with an edit still waiting for its save delay saves it (never dropped)
   useEffect(() => () => { if (timer.current) { clearTimeout(timer.current); timer.current = 0; persistRef.current(); } }, []);
@@ -577,7 +597,7 @@ function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
       {undo.node}
       {confirm === "hide" && <ConfirmDialog title={`Hide “${label}”?`} tone="warning" danger={false} confirmLabel="Hide category"
         body="Learners will no longer see this category or anything in it, including published courses. Each course keeps its own state, so making the category visible again restores what was published."
-        onConfirm={() => { requireOnline(); return setCategoryHidden(me, id, true, tax.hidden); }} onClose={() => setConfirm(null)} />}
+        onConfirm={() => { requireOnline(); return setCategoryHidden(me, id, true); }} onClose={() => setConfirm(null)} />}
       {confirm === "restore" && <ShowCategoryDialog me={me} catId={id} label={label} mode="show" R={R} onClose={() => setConfirm(null)} />}
       {confirm === "publishmany" && <ShowCategoryDialog me={me} catId={id} label={label} mode="publish" R={R} onClose={() => setConfirm(null)} />}
       {confirm === "delete" && <CategoryDeleteDialog me={me} catId={id} label={label} categories={tax.categories} R={R}

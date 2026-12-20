@@ -1012,10 +1012,19 @@ service cloud.firestore {
     // The denormalised hidden-category list the course rules consult.
     match /academySettings/categoryIndex {
       allow read: if isApproved();
+      // Every client writer changes ONE category's ids (the category plus at most one
+      // legacy alias): creation adds its id, hide/restore adds or removes its ids. So a
+      // write may add at most 2 ids and remove at most 2, so a list rebuilt from a stale or
+      // empty client copy can't drop other categories' entries. Server paths (deletion
+      // finalize, seed) use the Admin SDK.
       allow write: if isAdmin()
         && request.resource.data.keys().hasOnly(['hidden', 'updatedAt', 'updatedBy'])
         && request.resource.data.get('hidden', []) is list
-        && request.resource.data.updatedAt == request.time;
+        && request.resource.data.updatedAt == request.time
+        && (resource == null
+          ? request.resource.data.get('hidden', []).size() <= 2
+          : (request.resource.data.get('hidden', []).toSet().difference(resource.data.get('hidden', []).toSet()).size() <= 2
+            && resource.data.get('hidden', []).toSet().difference(request.resource.data.get('hidden', []).toSet()).size() <= 2));
     }
 
     // Learn-home settings. Admin-managed, approved members read.
