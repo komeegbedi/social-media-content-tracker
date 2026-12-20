@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { initFieldState, reconcileFieldState, editField, planFieldSave, settleFieldSave, pendingLinkEdits,
-  linkView, markLinksSaved, classifySaveError, normalizeLinkEdits } from "./taskFieldSave.js";
+  linkView, markLinksSaved, classifySaveError, normalizeLinkEdits, saveConfirmed, hasUnsavedFieldEdits } from "./taskFieldSave.js";
 
 const task = (over = {}) => ({ type: "Poster", links: { ig: "https://x.com/ig", landscape: "https://x.com/land" }, blockedOn: "", ...over });
 
@@ -84,4 +84,33 @@ test("error classification and transition-edit validation", () => {
   assert.deepEqual(normalizeLinkEdits({ ig: " https://x.com/a ", video: "" }), { ok: true, edits: { ig: "https://x.com/a", video: "" } });
   assert.deepEqual(normalizeLinkEdits({ ig: "nope" }), { ok: false, key: "ig" });
   assert.deepEqual(normalizeLinkEdits({ __proto__x: "https://x.com" }), { ok: false, key: "__proto__x" });
+});
+
+test("saveConfirmed: only the latest save, and only while the field still holds the written value", () => {
+  const task = { links: {}, blockedOn: "" };
+  let s = initFieldState(task);
+  s = editField(s, "blockedOn", "A");
+  const a = planFieldSave(s, "blockedOn", task); s = a.state;
+  s = editField(s, "blockedOn", "B");                                // typed during save A
+  s = settleFieldSave(s, "blockedOn", a.seq, true);                  // A acknowledged
+  assert.equal(saveConfirmed(s, "blockedOn", a.seq, a.value), false, "A's ack must not confirm B");
+  assert.equal(s.blockedOn.status, "dirty");
+  const b = planFieldSave(s, "blockedOn", { ...task, blockedOn: "A" }); s = b.state;
+  s = settleFieldSave(s, "blockedOn", b.seq, true);
+  assert.equal(saveConfirmed(s, "blockedOn", b.seq, b.value), true);
+  assert.equal(saveConfirmed(s, "blockedOn", a.seq, a.value), false, "an older seq never confirms");
+});
+
+test("hasUnsavedFieldEdits: dirty or failed and different from live; saving and reverted edits don't count", () => {
+  const task = { links: { video: "https://x.test/v" }, blockedOn: "" };
+  let s = initFieldState(task);
+  assert.equal(hasUnsavedFieldEdits(s, task), false);
+  s = editField(s, "blockedOn", "venue");
+  assert.equal(hasUnsavedFieldEdits(s, task), true);
+  const p = planFieldSave(s, "blockedOn", task); s = p.state;           // saving
+  assert.equal(hasUnsavedFieldEdits(s, task), false);
+  s = settleFieldSave(s, "blockedOn", p.seq, false, "permission");      // refused
+  assert.equal(hasUnsavedFieldEdits(s, task), true);
+  let r = editField(initFieldState(task), "links.video", " https://x.test/v ");   // same value, re-typed
+  assert.equal(hasUnsavedFieldEdits(r, task), false);
 });

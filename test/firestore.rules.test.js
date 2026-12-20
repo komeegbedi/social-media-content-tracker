@@ -970,3 +970,11 @@ test("emailDeliveries receipt: admin-read only; no client writes (incl. usageV1A
   await assertFails(updateDoc(ref(as("admin")), { usageV1Applied: false }));
   await assertFails(deleteDoc(ref(as("admin"))));
 });
+
+test("profiles are never deleted by a client — removal and rejection go through the removeUser callable", async () => {
+  await assertFails(deleteDoc(doc(as("admin"), "users", "pending")));   // rejecting a registration
+  await assertFails(deleteDoc(doc(as("admin"), "users", "member")));    // removing a member
+  await assertFails(deleteDoc(doc(as("pending"), "users", "pending"))); // nor their own
+  // Admins still approve and edit profiles directly (subject to the QA invariant).
+  await assertSucceeds(updateDoc(doc(as("admin"), "users", "pending"), { status: "approved", skills: ["edit"], location: ["479"] }));
+});

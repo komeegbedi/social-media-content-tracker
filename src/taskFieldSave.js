@@ -72,6 +72,24 @@ export function settleFieldSave(state, field, seq, ok, error = null) {
   return { ...state, [field]: ok ? { ...s, status: "clean", error: null } : { ...s, status: "failed", error: error || "other" } };
 }
 
+/* Whether a save's success may be shown: the field's LATEST save (`seq`) was acknowledged
+   and the field still holds exactly the value that was written. Typing after the save
+   started leaves the field dirty, so an older acknowledgement never shows "Saved". */
+export function saveConfirmed(state, field, seq, value) {
+  const s = state && state[field];
+  return !!s && s.seq === seq && s.status === "clean" && trim(s.value) === trim(value);
+}
+
+/* Edits that would be lost if the drawer closed now: typed and not yet sent (dirty), or
+   refused by the server (failed), and different from the live value. A save in flight is
+   not counted: it carries on after the drawer closes and a failure is still reported. */
+export function hasUnsavedFieldEdits(state, task) {
+  return FIELD_KEYS.some((f) => {
+    const s = state && state[f];
+    return !!s && (s.status === "dirty" || s.status === "failed") && trim(s.value) !== trim(liveValue(task, f));
+  });
+}
+
 // The link view to display / validate: the local value of every link field.
 export function linkView(state) {
   return Object.fromEntries(LINK_KEYS.map((k) => [k, state[`links.${k}`].value]));
