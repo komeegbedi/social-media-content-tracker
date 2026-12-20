@@ -12,10 +12,10 @@
      • images are read with getBlob (auth-checked by storage.rules) → object URLs;
        no download URLs are ever requested or stored. */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { acquireShared, releaseShared, restartShared, sharedState, sessionGen, cachedImageUrl, storeImageUrl, retainImage, releaseImage, onAcademyClear, clearAcademySession } from "./academyCache.js";
+import { acquireShared, releaseShared, restartShared, sharedState, sessionGen, cachedImageUrl, storeImageUrl, retainImage, releaseImage, onAcademyClear, clearAcademySession, _clearImagePinsForTests } from "./academyCache.js";
 import {
-  collection, collectionGroup, doc, query, where, onSnapshot, getDoc, getDocs, getDocsFromServer,
-  setDoc, updateDoc, deleteDoc, addDoc, writeBatch, serverTimestamp, deleteField, FieldPath, runTransaction,
+  collection, collectionGroup, doc, query, where, onSnapshot, getDoc, getDocs, getDocsFromServer, getDocFromServer,
+  setDoc, updateDoc, deleteDoc, addDoc, writeBatch, serverTimestamp, deleteField, FieldPath, runTransaction, arrayUnion,
 } from "firebase/firestore";
 import { db, callFunction, getStorageInstance } from "./firebase";
 import { guardedImport } from "./appUpdate.js";
@@ -24,7 +24,7 @@ import { courseCounters, newId, toMs, normalizeCategory, normalizeTopics, nameKe
   isAcademyEditor, ACADEMY_CATEGORIES, LEGACY_CATEGORY_IDS, quizMode, publishBlockers, flatLessons, categoryIdFromName } from "./academyProgress.js";
 import { videoRecord } from "./academyVideo.js";
 import { createStarterCategories } from "./academyBootstrap.js";
-import { runCourseDeletion, pathsReferencingCourse } from "./academyDeletion.js";
+import { runCourseDeletion, pathsReferencingCourse, REF, classifyImageRefs, PENDING_IMAGES_MAX } from "./academyDeletion.js";
 import { courseRow } from "./academyCategoryDeletion.js";
 import { GUIDE_CONTENT_FIELDS, guideDraftFromLive, guidePublishIssues, guideRow } from "./academyGuides.js";
 import { orderCourses } from "./academyOrder.js";
@@ -180,10 +180,14 @@ export const updateCategory = (me, id, patch) => updateDoc(doc(db, "academyCateg
    short random suffix, fixed forever after; renames never touch it. */
 // ≤ 40 chars in total (the rules' limit): a 35-char slug + "-" + 4 random chars.
 export const newCategoryId = (name) => categoryIdFromName(name, Math.random().toString(36).slice(2, 6));
-export async function createCategoryDraft(me, id, { name, description = "", short = "", order = 0 }, currentHidden = []) {
+/* The new (hidden) record and its entry in the hidden index are one batch. The index gets
+   ONLY this id, merged in with arrayUnion — never a list rebuilt from a client copy, which
+   could be stale, still loading or empty, and would undo another admin's hide/unhide or
+   another new category. Works offline and when the index doc doesn't exist yet. */
+export async function createCategoryDraft(me, id, { name, description = "", short = "", order = 0 }) {
   const b = writeBatch(db);
   b.set(doc(db, "academyCategories", id), { name: String(name || "Untitled category").trim().slice(0, 60) || "Untitled category", short: String(short || "").trim().slice(0, 30), description: String(description || "").slice(0, 300), order, hidden: true, cover: null, courseOrder: [], ...stamp(me, true) });
-  b.set(doc(db, "academySettings/categoryIndex"), { hidden: [...new Set([...currentHidden, id])], updatedAt: serverTimestamp(), updatedBy: me.id });
+  b.set(doc(db, "academySettings/categoryIndex"), { hidden: arrayUnion(id), updatedAt: serverTimestamp(), updatedBy: me.id }, { merge: true });
   await b.commit();
   return id;
 }
@@ -745,10 +749,17 @@ export async function deleteGuideHard(me, gid) {
     try { const rs = await getDocs(query(collectionGroup(db, "guideReviews"), where("guideId", "==", gid))); await batchDelete(rs.docs.map((x) => x.ref)); }
     catch { reviewsLeft = true; /* left behind; never shown once the resource is gone */ }
   }
-  const keep = images.length ? await imagesReferencedElsewhere(images, null, { guideId: gid }).catch(() => new Set(images)) : new Set();
-  const failed = [];
-  for (const p of images.filter((x) => !keep.has(x))) { try { await deleteImage(p); } catch (e) { if (e?.code !== "storage/object-not-found") failed.push(p); } }
-  return { pendingCleared: failed.length === 0 && !reviewsLeft, failedImages: failed, keptShared: [...keep] };
+  // an image whose check fails (or is answered from the cache) is NOT deleted
+  // and is reported as not cleaned up — never as "kept because shared"
+  const status = images.length ? await imageReferenceStatus(images, null, { guideId: gid }) : new Map();
+  const failed = [], unverified = [], kept = [];
+  for (const p of images) {
+    const st = status.get(p);
+    if (st === REF.REFERENCED) { kept.push(p); continue; }
+    if (st !== REF.UNREFERENCED) { unverified.push(p); failed.push(p); continue; }
+    try { await deleteImage(p); } catch (e) { if (e?.code !== "storage/object-not-found") failed.push(p); }
+  }
+  return { pendingCleared: failed.length === 0 && !reviewsLeft, failedImages: failed, unverifiedImages: unverified, keptShared: kept };
 }
 /* Impact checks before a deletion read the SERVER only (never the local cache): offline,
    they fail visibly and the review offers Retry instead of showing unconfirmed results. */
@@ -841,7 +852,17 @@ export function deleteCourseHard(me, courseId, pending = null) {
       try { pathsAffected = await pathsUsingCourse(id); } catch {}
       return { exists: course.exists() || draft.exists(), title: course.exists() ? course.data().title : draft.exists() ? draft.data().title : "", contentRefs, images, pathsAffected };
     },
-    markPending: (id, entry) => setDoc(doc(db, PENDING_DOC), { courses: { [id]: { title: String(entry.title).slice(0, 120), images: entry.images.slice(0, 200), at: Date.now() } }, updatedAt: serverTimestamp(), updatedBy: me.id }, { merge: true }),
+    // ADD to the entry (in a transaction: concurrent runs or an earlier run's
+    // leftovers are never dropped); refused, before anything is deleted, if the
+    // entry would grow past PENDING_IMAGES_MAX — never silently truncated
+    markPending: (id, entry) => runTransaction(db, async (tx) => {
+      const ref = doc(db, PENDING_DOC);
+      const snap = await tx.get(ref);
+      const prev = snap.exists() ? snap.data().courses?.[id] : null;
+      const images = [...new Set([...(Array.isArray(prev?.images) ? prev.images : []), ...entry.images])];
+      if (images.length > PENDING_IMAGES_MAX) throw Object.assign(new Error("This course has too many images to delete in one go."), { code: "too-many-images" });
+      tx.set(ref, { courses: { [id]: { title: String(entry.title).slice(0, 120), images, at: Date.now() } }, updatedAt: serverTimestamp(), updatedBy: me.id }, { merge: true });
+    }),
     deleteContent: async (refs) => {
       for (const r of refs) if (r && r.draftBatch) { const b = writeBatch(db); r.draftBatch.forEach((x) => b.delete(x)); await b.commit(); }
       await batchDelete(refs.filter((r) => !(r && r.draftBatch)));
@@ -849,9 +870,24 @@ export function deleteCourseHard(me, courseId, pending = null) {
     deleteProgress: async (id) => { const s = await getDocs(query(collectionGroup(db, "courseProgress"), where("courseId", "==", id))); await batchDelete(s.docs.map((d) => d.ref)); return s.docs.length; },
     deleteAttempts: async (id) => { const s = await getDocs(query(collectionGroup(db, "attempts"), where("courseId", "==", id))); await batchDelete(s.docs.map((d) => d.ref)); return s.docs.length; },
     deleteImage,
-    referencedElsewhere: imagesReferencedElsewhere,
+    referenceStatus: (paths, id) => imageReferenceStatus(paths, id),
     isNotFound: (e) => e && e.code === "storage/object-not-found",
-    clearPending: (id) => updateDoc(doc(db, PENDING_DOC), new FieldPath("courses", id), deleteField(), "updatedAt", serverTimestamp(), "updatedBy", me.id),
+    // remove only what this run resolved; drop the entry only when the run
+    // was complete and nothing is left in it. Returns whether it was dropped.
+    settlePending: (id, { resolved, complete }) => runTransaction(db, async (tx) => {
+      const ref = doc(db, PENDING_DOC);
+      const snap = await tx.get(ref);
+      const prev = snap.exists() ? snap.data().courses?.[id] : null;
+      if (!prev) return complete;
+      const done = new Set(resolved);
+      const remaining = (Array.isArray(prev.images) ? prev.images : []).filter((p) => !done.has(p));
+      if (complete && !remaining.length) {
+        tx.update(ref, new FieldPath("courses", id), deleteField(), "updatedAt", serverTimestamp(), "updatedBy", me.id);
+        return true;
+      }
+      tx.update(ref, new FieldPath("courses", id, "images"), remaining, "updatedAt", serverTimestamp(), "updatedBy", me.id);
+      return false;
+    }),
   }, courseId, pending);
 }
 
@@ -937,36 +973,46 @@ export async function uploadImage(path, blob, contentType, { timeoutMs = 90000, 
       (e) => finish(() => { try { e.bucket = st?.app?.options?.storageBucket || ""; } catch { /* frozen error */ } reject(e); }));
   });
 }
-/* Which of `paths` are still used by anything OTHER than course `courseId`:
+/* Where each of `paths` is used, besides course `courseId` / guide `guideId`:
    another course or course draft (cover), any live or draft lesson (thumb),
-   a quick guide (thumb), a learning path or category (cover). Folder
-   ownership alone isn't enough — data copied between courses can point at
-   another course's file. If a check can't complete, the path counts as still
-   used (an image is only deleted when it's provably unreferenced). */
-export async function imagesReferencedElsewhere(paths, courseId, { guideId = null } = {}) {
-  const keep = new Set();
-  const notThisCourse = (d) => {
-    // lesson docs live at courses/{cid}/lessons/{lid} or courseDrafts/{cid}/lessons/{lid}
-    const owner = d.ref.parent?.parent;
-    return owner ? owner.id !== courseId : d.id !== courseId;
-  };
+   a quick guide or its draft (thumb), a learning path or category (cover).
+   Folder ownership alone isn't enough — data copied between courses can point
+   at another course's file. Server reads only (never the local cache).
+   Returns Map<path, REF>; never throws: a query that fails, or that the SDK
+   answers from the cache, makes the path UNKNOWN (see classifyImageRefs). */
+export async function imageReferenceStatus(paths, courseId, { guideId = null } = {}) {
+  const out = new Map();
+  const asResult = (r, ownerOf) => r.status !== "fulfilled" ? { ok: false, fromCache: true, docs: [] }
+    : { ok: true, fromCache: r.value?.metadata?.fromCache !== false, docs: (r.value?.docs || []).map((d) => ({ id: d.id, ...(ownerOf ? { ownerId: ownerOf(d) } : {}) })) };
+  // lesson docs live at courses/{cid}/lessons/{lid} or courseDrafts/{cid}/lessons/{lid}
+  const lessonOwner = (d) => d.ref?.parent?.parent?.id ?? null;
   for (const p of [...new Set(paths)].filter(Boolean)) {
+    const rs = await Promise.allSettled([
+      getDocsFromServer(query(collection(db, "courses"), where("cover.path", "==", p))),
+      getDocsFromServer(query(collection(db, "courseDrafts"), where("cover.path", "==", p))),
+      getDocsFromServer(query(collectionGroup(db, "lessons"), where("thumb.path", "==", p))),
+      getDocsFromServer(query(collection(db, "guides"), where("thumb.path", "==", p))),
+      getDocsFromServer(query(collection(db, "guideDrafts"), where("thumb.path", "==", p))),
+      getDocsFromServer(query(collection(db, "paths"), where("cover.path", "==", p))),
+      getDocsFromServer(query(collection(db, "academyCategories"), where("cover.path", "==", p))),
+    ]);
+    const [courses, courseDrafts, lessons, guides, guideDrafts, pathsQ, categories] = rs;
+    let st;
     try {
-      const qs = await Promise.all([
-        getDocs(query(collection(db, "courses"), where("cover.path", "==", p))),
-        getDocs(query(collection(db, "courseDrafts"), where("cover.path", "==", p))),
-        getDocs(query(collectionGroup(db, "lessons"), where("thumb.path", "==", p))),
-        getDocs(query(collection(db, "guides"), where("thumb.path", "==", p))),
-        getDocs(query(collection(db, "paths"), where("cover.path", "==", p))),
-        getDocs(query(collection(db, "academyCategories"), where("cover.path", "==", p))),
-        getDocs(query(collection(db, "guideDrafts"), where("thumb.path", "==", p))),
-      ]);
-      const [courses, drafts, lessons, guides, pathsQ, cats, guideDrafts] = qs;
-      if ([...courses.docs, ...drafts.docs].some((d) => d.id !== courseId) || lessons.docs.some(notThisCourse)
-        || [...guides.docs, ...guideDrafts.docs].some((d) => d.id !== guideId) || pathsQ.size || cats.size) keep.add(p);
-    } catch { keep.add(p); }
+      st = classifyImageRefs({
+        courses: asResult(courses), courseDrafts: asResult(courseDrafts), lessons: asResult(lessons, lessonOwner),
+        guides: asResult(guides), guideDrafts: asResult(guideDrafts), paths: asResult(pathsQ), categories: asResult(categories),
+      }, { courseId, guideId });
+    } catch { st = REF.UNKNOWN; }
+    out.set(p, st);
   }
-  return keep;
+  return out;
+}
+/* Which of `paths` must be KEPT: used elsewhere, or not provably unused (an
+   image is only deleted when the server confirms nothing else references it). */
+export async function imagesReferencedElsewhere(paths, courseId, { guideId = null } = {}) {
+  const status = await imageReferenceStatus(paths, courseId, { guideId });
+  return new Set([...new Set(paths)].filter(Boolean).filter((p) => status.get(p) !== REF.UNREFERENCED));
 }
 /* The images a course may delete now: in its own folders AND unreferenced elsewhere. */
 async function safeToDeleteFor(courseId, paths) {
@@ -1010,21 +1056,28 @@ function pumpImages() {
 /* A component that no longer needs an image (it unmounted, e.g. the learner
    moved on) withdraws its interest; a download that hasn't STARTED and that
    nobody waits for any more leaves the queue, so it never delays the images on
-   the screen the learner moved to. */
+   the screen the learner moved to. A withdrawal is bound to the job it waited
+   on, and counts once: it can never cancel a later job for the same path that
+   another component is waiting on (e.g. one queued after a sign-out cleared
+   the queue while this component's download was still running). */
+function withdraw(path, job) {
+  if (job.started || job.waiters <= 0) return;
+  job.waiters -= 1;
+  if (job.waiters > 0) return;
+  const i = _queue.indexOf(job);
+  if (i >= 0) _queue.splice(i, 1);
+  if (_inflight.get(path)?.job === job) _inflight.delete(path);
+  job.reject(cancelled());
+}
 export function releaseImageRequest(path) {
   const f = _inflight.get(path);
-  if (!f || f.job.started) return;
-  f.job.waiters -= 1;
-  if (f.job.waiters > 0) return;
-  const i = _queue.indexOf(f.job);
-  if (i >= 0) _queue.splice(i, 1);
-  _inflight.delete(path);
-  f.job.reject(cancelled());
+  if (f) withdraw(path, f.job);
 }
-export async function imageObjectUrl(path, { timeoutMs = IMAGE_TIMEOUT_MS, waiter = false } = {}) {
+/* Internal: `{ promise, job }` for a path — a cache hit has no job. */
+function requestImage(path, { timeoutMs = IMAGE_TIMEOUT_MS, waiter = false } = {}) {
   const hit = cachedImageUrl(path);
-  if (hit) return hit;
-  if (_inflight.has(path)) { const f = _inflight.get(path); if (waiter) f.job.waiters += 1; return f.promise; }
+  if (hit) return { promise: Promise.resolve(hit), job: null };
+  if (_inflight.has(path)) { const f = _inflight.get(path); if (waiter) f.job.waiters += 1; return f; }
   const gen = sessionGen();
   const run = async () => {
     let timer;
@@ -1032,46 +1085,58 @@ export async function imageObjectUrl(path, { timeoutMs = IMAGE_TIMEOUT_MS, waite
     const load = (async () => {
       const [{ ref, getBlob }, st] = await Promise.all([storageModule(), getStorageInstance()]);
       const blob = await getBlob(ref(st, path));
-      const url = URL.createObjectURL(blob);
-      // a download from a previous session is revoked, never cached
-      if (!storeImageUrl(path, url, gen)) throw Object.assign(new Error("Signed out."), { code: "cancelled" });
-      return url;
+      // A download from a previous session is revoked, never cached. If the
+      // path is already cached (this download outlived a timeout and a retry
+      // won), the cached URL is kept and this one is revoked.
+      const kept = storeImageUrl(path, URL.createObjectURL(blob), gen);
+      if (!kept) throw Object.assign(new Error("Signed out."), { code: "cancelled" });
+      return kept;
     })();
     try { return await Promise.race([load, timeout]); } finally { clearTimeout(timer); }
   };
   const job = { run, resolve: null, reject: null, started: false, waiters: waiter ? 1 : 0 };
   const p = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; _queue.push(job); pumpImages(); })
     .finally(() => { if (_inflight.get(path)?.promise === p) _inflight.delete(path); });
-  _inflight.set(path, { promise: p, job });
-  return p;
+  const entry = { promise: p, job };
+  _inflight.set(path, entry);
+  return entry;
+}
+export async function imageObjectUrl(path, opts) {
+  return requestImage(path, opts).promise;
 }
 /* `visible`: start loading only once the image is on (or near) the screen.
-   While mounted the cached URL is retained (never evicted under it). */
+   While mounted on a path, the component pins it (never evicted under it) —
+   whether or not it was cached yet. Results are applied only by the effect run
+   that asked for them: after the path changes, an older request finishing (or
+   timing out) late can't overwrite the newer image's state. */
 export function useImageUrl(imageRef, visible = true) {
   const path = imageRef?.path || null;
   const [state, setState] = useState(() => ({ path, url: path ? cachedImageUrl(path) : null, error: false }));
-  const alive = useRef(true);
-  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => {
     if (!path) return undefined;
     retainImage(path);
     return () => releaseImage(path);
-  }, [path, state.url]);
+  }, [path]);
   useEffect(() => {
     if (!path) { setState({ path, url: null, error: false }); return; }
     const cached = cachedImageUrl(path);
     if (cached) { setState({ path, url: cached, error: false }); return; }
     if (!visible) { setState((s) => (s.path === path && !s.url && !s.error ? s : { path, url: null, error: false })); return; }
     setState({ path, url: null, error: false });
+    let current = true;
     let waiting = true;
-    imageObjectUrl(path, { waiter: true }).then(
-      (url) => { waiting = false; if (alive.current) setState({ path, url, error: false }); },
-      (e) => { waiting = false; if (alive.current && e?.code !== "cancelled") setState({ path, url: null, error: true }); });
-    return () => { if (waiting) releaseImageRequest(path); };
+    const req = requestImage(path, { waiter: true });
+    req.promise.then(
+      (url) => { waiting = false; if (current) setState({ path, url, error: false }); },
+      (e) => { waiting = false; if (current && e?.code !== "cancelled") setState({ path, url: null, error: true }); });
+    return () => {
+      current = false;
+      if (waiting && req.job) withdraw(path, req.job);
+    };
   }, [path, visible]);
   return state.path === path ? state : { path, url: null, error: false };
 }
-export const _resetImageCacheForTests = () => { clearAcademySession(); _active = 0; };
+export const _resetImageCacheForTests = () => { clearAcademySession(); _clearImagePinsForTests(); _active = 0; };
 
 
 /* =====================================================================
@@ -1099,19 +1164,23 @@ const shapeDraftLesson = (l) => {
 /* Everything the course workspace needs. Opening writes NOTHING: a course
    with no draft is edited from a copy of the live docs, persisted on the
    first change. */
-export async function loadCourseWorkspace(cid) {
-  const [dSnap, lSnap] = await Promise.all([getDoc(draftRef(cid)), getDoc(doc(db, "courses", cid))]);
+/* `fromServer`: never answer from the local cache (throws offline) — used when
+   the result decides whether an image may be deleted. */
+export async function loadCourseWorkspace(cid, { fromServer = false } = {}) {
+  const readDoc = fromServer ? getDocFromServer : getDoc;
+  const readDocs = fromServer ? getDocsFromServer : getDocs;
+  const [dSnap, lSnap] = await Promise.all([readDoc(draftRef(cid)), readDoc(doc(db, "courses", cid))]);
   const liveCourse = lSnap.exists() ? { id: cid, ...lSnap.data() } : null;
-  const liveLessons = liveCourse ? (await getDocs(collection(db, `courses/${cid}/lessons`))).docs.map((d) => ({ id: d.id, ...d.data() })) : [];
+  const liveLessons = liveCourse ? (await readDocs(collection(db, `courses/${cid}/lessons`))).docs.map((d) => ({ id: d.id, ...d.data() })) : [];
   if (dSnap.exists()) {
-    const dl = await getDocs(collection(db, `courseDrafts/${cid}/lessons`));
+    const dl = await readDocs(collection(db, `courseDrafts/${cid}/lessons`));
     const head = dSnap.data();
     const lessons = Object.fromEntries(dl.docs.map((d) => [d.id, d.data()]));
     return { draftExists: true, head: { rev: head.rev, publishedRev: head.publishedRev }, course: normalizeOutline(head, lessons), lessons, liveCourse, liveLessons };
   }
   if (liveCourse) {
     const keys = {};
-    await Promise.all(liveLessons.filter((l) => quizMode(l) !== "none").map(async (l) => { const k = await getDoc(doc(db, `courses/${cid}/quizKeys/${l.id}`)); if (k.exists()) keys[l.id] = k.data(); }));
+    await Promise.all(liveLessons.filter((l) => quizMode(l) !== "none").map(async (l) => { const k = await readDoc(doc(db, `courses/${cid}/quizKeys/${l.id}`)); if (k.exists()) keys[l.id] = k.data(); }));
     const { course, lessons } = draftFromLive(liveCourse, liveLessons, keys);
     return { draftExists: false, head: { rev: 0, publishedRev: 0 }, course, lessons, liveCourse, liveLessons };
   }
@@ -1140,17 +1209,18 @@ export async function saveCourseDraft(me, cid, { course, lessons, dirtyLessonIds
   });
 }
 /* After a successful save: replaced/removed uploads that nothing references any
-   more. References are re-read from the SERVER at clean-up time — the stored
-   draft and the published course — plus the editor's in-memory draft, so a
+   more. References are re-read from the SERVER (never the local cache) at
+   clean-up time — the stored draft and the published course, then every other
+   reference (imageReferenceStatus) — plus the editor's in-memory draft, so a
    publish from another tab (or a stale cache) can never cause an image the
-   learners still see to be deleted. */
+   learners still see to be deleted. Offline, nothing is deleted. */
 /* `local` is the editor's model, or a function returning its CURRENT model: it is read
    after the server reads and again before each delete, so an image brought back meanwhile
    (e.g. Undo of a lesson removal) is never deleted. */
 export async function cleanupDraftImages(cid, candidates, local) {
   if (!cid || !candidates || !candidates.length) return [];
   const current = () => { const m = typeof local === "function" ? local() : local; return imagePathsOf(m?.course, m?.lessons); };
-  const ws = await loadCourseWorkspace(cid);                 // throws → nothing is deleted
+  const ws = await loadCourseWorkspace(cid, { fromServer: true });   // throws → nothing is deleted
   const draftPaths = new Set([...current(), ...(ws.draftExists ? imagePathsOf(ws.course, ws.lessons) : [])]);
   const livePaths = imagePathsOf(ws.liveCourse, Object.fromEntries((ws.liveLessons || []).map((l) => [l.id, l])));
   const paths = await safeToDeleteFor(cid, deletableAfterDraftSave(candidates, { draftPaths, livePaths }, cid));
