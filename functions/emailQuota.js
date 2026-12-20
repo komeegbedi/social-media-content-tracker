@@ -129,12 +129,29 @@ const monthDefaults = (period) => ({ provider: "resend", period, monthlyLimit: M
 const dayDefaults = (period) => ({ provider: "resend", period, dailyLimit: DAILY_LIMIT,
   reservedCount: 0, sentCount: 0, suppressedCount: 0, alertedDaily: false });
 
+// A period's usage: sent + held reservations + units whose send is UNCERTAIN (the
+// provider may have accepted them — counted conservatively, never as sent).
+const usedOf = (x) => (x.sentCount || 0) + (x.reservedCount || 0) + (x.uncertainCount || 0);
+const samePeriod = (a, b) => !!a && !!b && a.month === b.month && a.day === b.day;
+
 /* Atomically reserve ONE email against the monthly + daily budgets, applying
    priority gating — and, in the SAME transaction, stamp the delivery doc as
-   `reserved` so a reservation and its record can never disagree (no leak on a
-   crash between the two). Idempotent per delivery: if the doc is already
-   reserved (a prior attempt), no second reservation is taken.
-   Returns { allowed, reason?, usedPct, newThresholds[], dailyAlert }. */
+   `reserved` (with the UTC month/day the unit is held in: usagePeriod/usageDay)
+   so a reservation and its record can never disagree. Called on EVERY attempt:
+   • not yet reserved            → a new reservation (or a terminal suppression);
+   • reserved in THIS UTC day    → reused ({ already: true }); never a second unit;
+   • reserved in an EARLIER day  → a retry in a new period: the unit MOVES to the
+     current day (and month, if that changed) only if the current caps allow it;
+     otherwise the delivery is suppressed and the old unit released. Same-month
+     moves keep the monthly unit (already admitted under this month's gates).
+     If the earlier attempt's outcome is UNCERTAIN (priorUncertain: a network
+     failure or a crashed attempt — the provider may have accepted it then), the
+     old period keeps it as `uncertainCount` instead of simply releasing it;
+   • a legacy reservation without usagePeriod/usageDay → reused (its period is
+     unknown, so it can't be moved; settlement falls back to the caller's period);
+   • settled / sent              → { allowed: false, terminal: true } (stale worker).
+   Returns { allowed, reason?, already?, carried?, terminal?, period?, usedPct,
+   newThresholds[], dailyAlert }. `period` is where the unit is held for this attempt. */
 async function reserve({ type, priority, period, deliveryRef }) {
   const pr = priorityOf(type, priority);
   const mRef = monthRef(period.month), dRef = dayRef(period.day);
@@ -144,120 +161,217 @@ async function reserve({ type, priority, period, deliveryRef }) {
   const gate = await readResendGate(period);
   const accountUsed = gate.monthlyUsed;
   return db.runTransaction(async (tx) => {
-    // Reads first. A reservation already held for this delivery → reuse it.
+    // Reads first.
     const dvSnap = deliveryRef ? await tx.get(deliveryRef) : null;
-    if (dvSnap && dvSnap.exists && dvSnap.data().reserved) return { allowed: true, already: true };
-
-    const [mSnap, dSnap] = await Promise.all([tx.get(mRef), tx.get(dRef)]);
+    const dv = dvSnap && dvSnap.exists ? dvSnap.data() : null;
+    if (dv && (dv.settled || dv.status === "sent")) return { allowed: false, terminal: true, status: dv.status };
+    let held = null;
+    if (dv && dv.reserved) {
+      if (!dv.usagePeriod || !dv.usageDay) return { allowed: true, already: true, legacy: true };
+      held = { month: dv.usagePeriod, day: dv.usageDay };
+      if (samePeriod(held, period)) return { allowed: true, already: true, period: held };
+    }
+    const moveMonth = !held || held.month !== period.month;     // a unit is needed in the current month
+    const uncertain = !!(held && dv.priorUncertain);
+    const oldDRef = held ? dayRef(held.day) : null;
+    const oldMRef = held && moveMonth ? monthRef(held.month) : null;
+    const [mSnap, dSnap, oDSnap, oMSnap] = await Promise.all([tx.get(mRef), tx.get(dRef),
+      oldDRef ? tx.get(oldDRef) : null, oldMRef ? tx.get(oldMRef) : null]);
     const m = mSnap.exists ? mSnap.data() : monthDefaults(period.month);
     const d = dSnap.exists ? dSnap.data() : dayDefaults(period.day);
     const mLimit = m.monthlyLimit || MONTHLY_LIMIT;
     const dLimit = d.dailyLimit || DAILY_LIMIT;
-    const mUsed = (m.sentCount || 0) + (m.reservedCount || 0);
-    const dUsed = (d.sentCount || 0) + (d.reservedCount || 0);
+    const mUsed = usedOf(m);
+    const dUsed = usedOf(d);
     const usedPct = Math.round((mUsed / mLimit) * 100);
 
     // Gating (most restrictive first). The account-aware check uses Resend usage +
     // this-app's in-flight reservations (not yet reflected by Resend) vs the plan limit;
     // it only applies when a recent snapshot exists (else the safety cap alone governs).
+    // The monthly gates apply when a unit has to be taken in this month (a new send, or a
+    // retry whose reservation is from an earlier month); the daily cap applies always.
     const accountProjected = accountUsed != null ? accountUsed + (m.reservedCount || 0) + 1 : null;
     let deny = null;
     // gate.monthlyExhausted / gate.dailyExhausted are forced false by readResendGate while
     // PROVIDER_PERIOD_BASED_ENFORCEMENT_ENABLED is off, so these two provider-period branches
     // are INERT (never fire). They are retained only as the wiring a future, reviewed
     // provider-period design would re-enable through that single switch — see readResendGate.
-    if (gate.monthlyExhausted) deny = "resend_monthly_exhausted";      // inert (provider-period enforcement disabled)
-    else if (mUsed >= mLimit) deny = "monthly_limit";                  // APP-owned monthly safety cap (2,800/UTC month)
-    else if (accountProjected != null && accountProjected > RESEND_PLAN_MONTHLY_LIMIT) deny = "resend_account_limit"; // inert: accountUsed is null while header semantics unproven
+    if (moveMonth && gate.monthlyExhausted) deny = "resend_monthly_exhausted";      // inert (provider-period enforcement disabled)
+    else if (moveMonth && mUsed >= mLimit) deny = "monthly_limit";                  // APP-owned monthly safety cap (2,800/UTC month)
+    else if (moveMonth && accountProjected != null && accountProjected > RESEND_PLAN_MONTHLY_LIMIT) deny = "resend_account_limit"; // inert: accountUsed is null while header semantics unproven
     else if (gate.dailyExhausted) deny = "resend_daily_exhausted";     // inert (provider-period enforcement disabled)
     else if (dUsed >= dLimit) deny = "daily_limit";                    // APP-owned daily safety cap (90/UTC day)
-    else if (usedPct >= 95 && pr !== "critical") deny = "quota_95_noncritical";
-    else if (usedPct >= 85 && pr === "low") deny = "quota_85_low";
+    else if (moveMonth && usedPct >= 95 && pr !== "critical") deny = "quota_95_noncritical";
+    else if (moveMonth && usedPct >= 85 && pr === "low") deny = "quota_85_low";
+
+    // The unit held in an earlier day/month leaves it: released, or kept as uncertain.
+    const leaveOld = (ref, x) => {
+      if (!ref) return;
+      tx.set(ref, { reservedCount: Math.max(0, (x.reservedCount || 0) - 1),
+        ...(uncertain ? { uncertainCount: (x.uncertainCount || 0) + 1 } : {}),
+        lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    };
+    const oldD = oDSnap && oDSnap.exists ? oDSnap.data() : {};
+    const oldM = oMSnap && oMSnap.exists ? oMSnap.data() : {};
 
     if (deny) {
-      tx.set(mRef, { ...m, suppressedCount: (m.suppressedCount || 0) + 1, lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      // A same-month carried unit that is refused gives its monthly unit back too.
+      const mPatch = { suppressedCount: (m.suppressedCount || 0) + 1, lastUpdatedAt: FieldValue.serverTimestamp() };
+      if (held && !moveMonth) {
+        mPatch.reservedCount = Math.max(0, (m.reservedCount || 0) - 1);
+        if (uncertain) mPatch.uncertainCount = (m.uncertainCount || 0) + 1;
+      }
+      tx.set(mRef, { ...m, ...mPatch }, { merge: true });
       tx.set(dRef, { ...d, suppressedCount: (d.suppressedCount || 0) + 1, lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
-      // Suppressed is terminal — never reserved, so it's already settled.
-      if (deliveryRef) tx.update(deliveryRef, { status: "suppressed_quota_limit", suppressReason: deny, reserved: false, settled: true, failedAt: FieldValue.serverTimestamp() });
+      leaveOld(oldDRef, oldD); leaveOld(oldMRef, oldM);
+      // Suppressed is terminal — the delivery holds no reservation afterwards.
+      if (deliveryRef) tx.update(deliveryRef, { status: "suppressed_quota_limit", suppressReason: deny, reserved: false, settled: true,
+        failedAt: FieldValue.serverTimestamp(), ...(held ? { carriedFrom: { ...held, uncertain } } : {}) });
       return { allowed: false, reason: deny, usedPct };
     }
 
-    // Reserve, and flag the delivery doc atomically.
-    const newReservedM = (m.reservedCount || 0) + 1;
-    const newUsedM = (m.sentCount || 0) + newReservedM;
-    const alerted = m.alertedThresholds || [];
-    const newThresholds = THRESHOLDS.filter((t) => !alerted.includes(t) && newUsedM >= Math.round((t / 100) * mLimit));
-    tx.set(mRef, { ...m, reservedCount: newReservedM,
-      alertedThresholds: [...alerted, ...newThresholds], lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
-
+    let newThresholds = [];
+    let newUsedM = mUsed;
+    if (moveMonth) {
+      const newReservedM = (m.reservedCount || 0) + 1;
+      newUsedM = mUsed + 1;
+      const alerted = m.alertedThresholds || [];
+      newThresholds = THRESHOLDS.filter((t) => !alerted.includes(t) && newUsedM >= Math.round((t / 100) * mLimit));
+      tx.set(mRef, { ...m, reservedCount: newReservedM,
+        alertedThresholds: [...alerted, ...newThresholds], lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    }
     const newReservedD = (d.reservedCount || 0) + 1;
-    const dailyAlert = !d.alertedDaily && (newReservedD + (d.sentCount || 0)) >= dLimit;
+    const dailyAlert = !d.alertedDaily && (dUsed + 1) >= dLimit;
     tx.set(dRef, { ...d, reservedCount: newReservedD,
       alertedDaily: d.alertedDaily || dailyAlert, lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    leaveOld(oldDRef, oldD); leaveOld(oldMRef, oldM);
 
     if (deliveryRef) tx.update(deliveryRef, { reserved: true, settled: false,
-      usagePeriod: period.month, usageDay: period.day, reservedAt: FieldValue.serverTimestamp() });
+      usagePeriod: period.month, usageDay: period.day, reservedAt: FieldValue.serverTimestamp(),
+      ...(held ? { carriedFrom: { ...held, uncertain }, priorUncertain: false, periodMoves: (dv.periodMoves || 0) + 1 } : {}) });
 
-    return { allowed: true, usedPct: Math.round((newUsedM / mLimit) * 100), newThresholds, dailyAlert };
+    return { allowed: true, ...(held ? { carried: true } : {}), period: { month: period.month, day: period.day },
+      usedPct: Math.round((newUsedM / mLimit) * 100), newThresholds, dailyAlert };
   });
+}
+
+// Counter adjustments per settlement kind (r = reserved, s = sent, f = failed,
+// u = uncertain; M = month, D = day). "uncertain" = given up without knowing whether
+// the provider accepted the send: the unit stays counted, as uncertain, never as sent.
+const ADJ = {
+  sent: { rM: -1, sM: +1, rD: -1, sD: +1 },
+  failed: { rM: -1, fM: +1, rD: -1 },
+  release: { rM: -1, rD: -1 },
+  uncertain: { rM: -1, uM: +1, rD: -1, uD: +1 },
+};
+// Releases that happened WITHOUT a confirmed provider answer for this delivery (given up
+// after retries, or by reconcile). A later confirmed success for it is accounted as sent.
+const RELEASED_UNCONFIRMED = new Set(["exhausted", "reconciled"]);
+
+/* Settlement inside a caller's transaction. `dv` is the delivery as read in `tx`
+   (all reads here happen before any write). Returns { settled, terminal?, status?, own? }.
+   opts.heldPeriod: the period the CALLING attempt held its unit in (from reserve()).
+   If another worker has since moved the unit to a later period, a confirmed send is
+   credited to the attempt's own period and the unit is released where it now is. */
+async function settleInTx(tx, deliveryRef, dv, kind, period, extra = {}, opts = {}) {
+  const held = opts.heldPeriod && opts.heldPeriod.month && opts.heldPeriod.day ? opts.heldPeriod : null;
+  if (dv.settled || dv.status === "sent") {
+    // A confirmed send for a record that was released without an answer (given up on or
+    // reconciled) is the truth: record it as sent and count it, once. Anything else that
+    // is already settled is terminal and unchanged.
+    if (kind === "sent" && dv.status === "failed" && !dv.reserved && RELEASED_UNCONFIRMED.has(dv.errorCode)) {
+      const at = held || (dv.usagePeriod && dv.usageDay ? { month: dv.usagePeriod, day: dv.usageDay } : period);
+      const [mS, dS] = await Promise.all([tx.get(monthRef(at.month)), tx.get(dayRef(at.day))]);
+      const m = mS.exists ? mS.data() : {}, day = dS.exists ? dS.data() : {};
+      tx.set(monthRef(at.month), { sentCount: (m.sentCount || 0) + 1, lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      tx.set(dayRef(at.day), { sentCount: (day.sentCount || 0) + 1, lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      tx.update(deliveryRef, { ...extra, sentAfterRelease: true, releasedAs: dv.errorCode });
+      return { settled: true, late: true };
+    }
+    return { settled: false, terminal: true, status: dv.status };
+  }
+  if (!dv.reserved) {
+    if (Object.keys(extra).length) tx.update(deliveryRef, extra);
+    return { settled: false };
+  }
+  const own = dv.usagePeriod && dv.usageDay ? { month: dv.usagePeriod, day: dv.usageDay } : period;
+  const credit = kind === "sent" && held && !samePeriod(held, own) ? held : own;   // where the send happened
+  const refs = { m: monthRef(own.month), d: dayRef(own.day), cm: monthRef(credit.month), cd: dayRef(credit.day) };
+  const [mS, dS, cmS, cdS] = await Promise.all([tx.get(refs.m), tx.get(refs.d),
+    credit === own ? null : tx.get(refs.cm), credit === own ? null : tx.get(refs.cd)]);
+  const m = mS.exists ? mS.data() : monthDefaults(own.month);
+  const day = dS.exists ? dS.data() : dayDefaults(own.day);
+  const adj = ADJ[kind] || ADJ.release;
+  if (credit === own) {
+    tx.set(refs.m, { reservedCount: Math.max(0, (m.reservedCount || 0) + adj.rM),
+      sentCount: (m.sentCount || 0) + (adj.sM || 0), failedCount: (m.failedCount || 0) + (adj.fM || 0),
+      ...(adj.uM ? { uncertainCount: (m.uncertainCount || 0) + adj.uM } : {}),
+      lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    tx.set(refs.d, { reservedCount: Math.max(0, (day.reservedCount || 0) + adj.rD),
+      sentCount: (day.sentCount || 0) + (adj.sD || 0),
+      ...(adj.uD ? { uncertainCount: (day.uncertainCount || 0) + adj.uD } : {}),
+      lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  } else {
+    // Sent by an attempt that held the unit in an earlier period: release it where it is
+    // now, count the send where it happened (and undo that period's "uncertain" mark if
+    // the move recorded one for this delivery). Same month → one monthly doc.
+    const cm = cmS.exists ? cmS.data() : {}, cd = cdS.exists ? cdS.data() : {};
+    const wasUncertain = !!(dv.carriedFrom && dv.carriedFrom.uncertain && dv.carriedFrom.day === credit.day);
+    if (credit.month === own.month) {
+      tx.set(refs.m, { reservedCount: Math.max(0, (m.reservedCount || 0) - 1), sentCount: (m.sentCount || 0) + 1,
+        lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    } else {
+      tx.set(refs.m, { reservedCount: Math.max(0, (m.reservedCount || 0) - 1), lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      tx.set(refs.cm, { sentCount: (cm.sentCount || 0) + 1,
+        ...(wasUncertain ? { uncertainCount: Math.max(0, (cm.uncertainCount || 0) - 1) } : {}),
+        lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    }
+    tx.set(refs.d, { reservedCount: Math.max(0, (day.reservedCount || 0) - 1), lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    tx.set(refs.cd, { sentCount: (cd.sentCount || 0) + 1,
+      ...(wasUncertain ? { uncertainCount: Math.max(0, (cd.uncertainCount || 0) - 1) } : {}),
+      lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  }
+  tx.update(deliveryRef, { reserved: false, settled: true, ...extra });
+  // On a SUCCESSFUL send, publish the app's internal safety usage to the real-time
+  // panel doc (merge → preserves the sanitized provider fields). Concurrent settlements
+  // serialize on the monthly doc, so appInitiatedThisMonth advances monotonically. No
+  // recipient/delivery data is written. Failed/released sends never increment sentCount.
+  // (Only for a send counted in the CURRENT UTC day — so also the current month: a
+  // late settlement into an earlier period must not publish that period's counts as
+  // "this month / this day".)
+  if (kind === "sent" && credit === own && own.day === dayKey()) {
+    // Internal telemetry: monthly is UTC-CALENDAR-MONTH scoped (NOT the Resend provider
+    // period) → telemetry only, not a provider safety cap. Daily is the real enforced guard.
+    const appInitiatedThisMonth = (m.sentCount || 0) + 1;
+    const appDailyThisDay = (day.sentCount || 0) + 1;
+    // Publish ONLY app-owned internal telemetry (unchanged sanitized shape) into the v1
+    // display doc as a DISJOINT merge field — never any provider field. The provider
+    // snapshot (model/monthly/daily/observedAt) is owned solely by resendObservationV1.js;
+    // merge keeps the two field sets independent. No display flag is imported here.
+    const pub = { internalTelemetry: { appInitiatedThisMonth, appSafetyCap: m.monthlyLimit || MONTHLY_LIMIT,
+      appDailyThisDay, appDailyLimit: day.dailyLimit || DAILY_LIMIT } };
+    tx.set(db.doc(DIAGNOSTICS_DOC), pub, { merge: true });
+  }
+  return { settled: true, own };
 }
 
 /* Settle a delivery's SINGLE reservation EXACTLY ONCE, atomically with the
    delivery-doc flag flip, so a reservation can never leak or be double-released.
-   kind: "sent" | "failed" | "release". `extra` patches the delivery doc.
-   • The reservation is settled against the UTC month/day it was RESERVED in (stored
-     on the delivery as usagePeriod/usageDay), not the caller's current period — a
-     retry or a slow send that crosses midnight UTC (or a month end) adjusts the same
-     counters it reserved from. `period` is only a fallback for records without them.
+   kind: "sent" | "failed" | "release" | "uncertain". `extra` patches the delivery doc.
+   • The reservation is settled against the UTC month/day it is HELD in (stored on the
+     delivery as usagePeriod/usageDay), not the caller's current period. `period` is
+     only a fallback for legacy records without them. opts.heldPeriod: see settleInTx.
    • A settled (or sent) delivery is TERMINAL: a late outcome from an overlapping or
      stale attempt is a no-op and never rewrites its status — this is also what makes
-     double-release impossible. Returns { settled, terminal?, status? }.
+     double-release impossible. The one exception is a confirmed send for a record that
+     was released without an answer (given up on / reconciled): it becomes "sent" and
+     is counted once. Returns { settled, terminal?, status?, late? }.
    • A delivery that was never reserved (and isn't settled) just records `extra`. */
-async function settleReservation(deliveryRef, kind, period, extra = {}) {
+async function settleReservation(deliveryRef, kind, period, extra = {}, opts = {}) {
   return db.runTransaction(async (tx) => {
     const dvSnap = await tx.get(deliveryRef);
     if (!dvSnap.exists) return { settled: false };
-    const dv = dvSnap.data();
-    if (dv.settled || dv.status === "sent") return { settled: false, terminal: true, status: dv.status };
-    if (!dv.reserved) {
-      if (Object.keys(extra).length) tx.update(deliveryRef, extra);
-      return { settled: false };
-    }
-    const own = dv.usagePeriod && dv.usageDay ? { month: dv.usagePeriod, day: dv.usageDay } : period;
-    const mRef = monthRef(own.month), dRef = dayRef(own.day);
-    const [mS, dS] = await Promise.all([tx.get(mRef), tx.get(dRef)]);
-    const m = mS.exists ? mS.data() : monthDefaults(own.month);
-    const day = dS.exists ? dS.data() : dayDefaults(own.day);
-    const adj = kind === "sent" ? { rM: -1, sM: +1, rD: -1, sD: +1 }
-      : kind === "failed" ? { rM: -1, fM: +1, rD: -1 }
-        : { rM: -1, rD: -1 }; // release
-    tx.set(mRef, { reservedCount: Math.max(0, (m.reservedCount || 0) + adj.rM),
-      sentCount: (m.sentCount || 0) + (adj.sM || 0), failedCount: (m.failedCount || 0) + (adj.fM || 0),
-      lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
-    tx.set(dRef, { reservedCount: Math.max(0, (day.reservedCount || 0) + adj.rD),
-      sentCount: (day.sentCount || 0) + (adj.sD || 0), lastUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
-    tx.update(deliveryRef, { reserved: false, settled: true, ...extra });
-    // On a SUCCESSFUL send, publish the app's internal safety usage to the real-time
-    // panel doc (merge → preserves the sanitized provider fields). Concurrent settlements
-    // serialize on the monthly doc, so appInitiatedThisMonth advances monotonically. No
-    // recipient/delivery data is written. Failed/released sends never increment sentCount.
-    // (Only for a reservation from the CURRENT UTC day — so also the current month: a
-    // late settlement into an earlier period must not publish that period's counts as
-    // "this month / this day".)
-    if (kind === "sent" && own.day === dayKey()) {
-      // Internal telemetry: monthly is UTC-CALENDAR-MONTH scoped (NOT the Resend provider
-      // period) → telemetry only, not a provider safety cap. Daily is the real enforced guard.
-      const appInitiatedThisMonth = (m.sentCount || 0) + 1;
-      const appDailyThisDay = (day.sentCount || 0) + 1;
-      // Publish ONLY app-owned internal telemetry (unchanged sanitized shape) into the v1
-      // display doc as a DISJOINT merge field — never any provider field. The provider
-      // snapshot (model/monthly/daily/observedAt) is owned solely by resendObservationV1.js;
-      // merge keeps the two field sets independent. No display flag is imported here.
-      const pub = { internalTelemetry: { appInitiatedThisMonth, appSafetyCap: m.monthlyLimit || MONTHLY_LIMIT,
-        appDailyThisDay, appDailyLimit: day.dailyLimit || DAILY_LIMIT } };
-      tx.set(db.doc(DIAGNOSTICS_DOC), pub, { merge: true });
-    }
-    return { settled: true };
+    return settleInTx(tx, deliveryRef, dvSnap.data(), kind, period, extra, opts);
   });
 }
 
@@ -289,22 +403,47 @@ async function alertAdmins({ monthlyThresholds = [], daily = false, period, used
    retry loop to finish them. The retry loops (the notification delivery sweep and
    the digest flush) normally resolve `unknown`/`pending` by re-attempting with the
    same idempotency key; reconcile only gives up on the stragglers, releasing the
-   single reservation EXACTLY ONCE (guarded by the settled flag → never a
-   double-release). Idempotency keys mean we never resend. */
-async function reconcile(graceMs = 60 * 60 * 1000) {
-  const cutoff = Date.now() - graceMs;
+   single reservation EXACTLY ONCE. Idempotency keys mean we never resend.
+   The query is only a candidate list: each record is re-read and re-checked INSIDE
+   its settlement transaction, so a record that an attempt has claimed since (status
+   processing, a live lease, or a higher attemptCount than the snapshot showed), or
+   that was attempted within the grace window, is left alone. Grace runs from the
+   LAST attempt (lastAttemptAt; reservedAt for older records): the longest normal gap
+   between attempts is about an hour (backoff 40 min + jitter + the 15-minute sweep,
+   or the hourly digest flush), so the default grace is two hours. A record whose last
+   attempt had an uncertain outcome is settled as "uncertain" (still counted), not
+   released. Legacy records without a stored period get the same checks. */
+const RECONCILE_GRACE_MS = 2 * 60 * 60 * 1000;
+const millisOf = (v) => (v && typeof v.toMillis === "function" ? v.toMillis() : (Number.isFinite(v) ? v : 0));
+async function reconcile(graceMs = RECONCILE_GRACE_MS, { hooks = {} } = {}) {
   const stuck = await db.collection("emailDeliveries")
     .where("status", "in", ["unknown", "pending"]).limit(50).get();
   let released = 0;
   for (const doc of stuck.docs) {
-    const x = doc.data();
-    if (x.settled || !x.reserved) continue;                 // already accounted for
-    const ra = (x.reservedAt && x.reservedAt.toMillis) ? x.reservedAt.toMillis() : 0;
-    if (ra && ra > cutoff) continue;                        // still within grace → let the retry loops try
-    if (!x.usagePeriod || !x.usageDay) { await doc.ref.update({ settled: true, status: "failed" }); continue; }
-    const r = await settleReservation(doc.ref, "release", { month: x.usagePeriod, day: x.usageDay },
-      { status: "failed", errorCode: "reconciled", errorMessage: "released after grace (gave up)" });
-    if (r.settled) released++;
+    const seen = doc.data();
+    if (seen.settled || !seen.reserved) continue;                 // already accounted for
+    if (hooks.beforeSettle) await hooks.beforeSettle(doc.id);
+    const r = await db.runTransaction(async (tx) => {
+      const s = await tx.get(doc.ref);
+      if (!s.exists) return null;
+      const x = s.data();
+      const now = Date.now();
+      if (x.settled || x.status === "sent" || !x.reserved) return null;            // settled meanwhile
+      if (x.status !== "unknown" && x.status !== "pending") return null;            // claimed since the snapshot
+      if ((x.attemptCount || 0) !== (seen.attemptCount || 0)) return null;          // a newer attempt exists
+      if (x.leaseUntil && x.leaseUntil > now) return null;                          // an attempt holds a live lease
+      const last = Math.max(millisOf(x.reservedAt), millisOf(x.lastAttemptAt));
+      if (last && last > now - graceMs) return null;                                // still within grace
+      const kind = x.status === "unknown" ? "uncertain" : "release";
+      const extra = { status: "failed", errorCode: "reconciled", errorMessage: "released after grace (gave up)" };
+      if (!x.usagePeriod || !x.usageDay) {
+        // Legacy record: its period is unknown, so no counter can be adjusted safely.
+        tx.update(doc.ref, { ...extra, reserved: false, settled: true });
+        return { settled: false };
+      }
+      return settleInTx(tx, doc.ref, x, kind, { month: x.usagePeriod, day: x.usageDay }, extra);
+    });
+    if (r && r.settled) released++;
   }
   return released;
 }
@@ -317,5 +456,5 @@ async function snapshot() {
 
 module.exports = {
   MONTHLY_LIMIT, DAILY_LIMIT, RESEND_PLAN_DAILY_LIMIT, priorityOf, periods,
-  reserve, settleReservation, alertAdmins, reconcile, snapshot,
+  reserve, settleReservation, alertAdmins, reconcile, snapshot, RECONCILE_GRACE_MS,
 };
