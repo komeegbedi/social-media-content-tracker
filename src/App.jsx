@@ -38,7 +38,10 @@ import {
   withAssigneeUids, computeAssigneeUids, isTaskAssignee, canAdvanceProduction,
 } from "./data";
 import { upcomingEvents, searchEvents, isoDate, seriesFromDoc, seriesCadenceLabel, nextOccurrences } from "./events";
-import { planTransition, workflowCapability } from "./workflowTransition";
+import { planTransition, workflowCapability, retryTransitionOnce } from "./workflowTransition";
+import { editorSnapshot, planTaskEdit, acceptTheirs, EDITOR_FIELD_LABELS } from "./taskEdit.js";
+import { initFieldState, reconcileFieldState, editField, planFieldSave, settleFieldSave, pendingLinkEdits, linkView,
+  markLinksSaved, classifySaveError, SAVE_ERROR_TEXT, LINK_KEYS } from "./taskFieldSave.js";
 import { useNotifications, NOTIF_META, NOTIF_FALLBACK, PREF_TYPES, NOTIF_SECTIONS, effectivePrefs, timeAgo } from "./notifications";
 import { NOTIF_PRIMARY, NOTIF_MORE, filterNotifications } from "./notifFilters";
 import { useSaveFlow } from "./useSaveFlow";
@@ -1532,19 +1535,38 @@ function Board({ profile, isAdmin }) {
   }, [tab, isAdmin, isReviewer, pendingCount]);   // isReviewer: the nav items change when the QA flag does (live profile)
 
   /* ---- task writes ---- */
-  const saveTask = async (t) => {
+  // edit (existing tasks only): { baseline, force } from the editor — see src/taskEdit.js.
+  const saveTask = async (t, edit = {}) => {
     const creating = !t.id;
-    // Stamp STABLE assignment identity (ownerUid / support[].uid / assigneeUids) from
-    // the current team roster. Duplicate or unmatched names are left unresolved and
-    // surfaced — never silently mapped to the wrong person (an admin can fix the name).
-    const { task: stamped, unresolved } = withAssigneeUids(t, users);
     showPending(creating ? "Creating content…" : "Saving changes…");
+    let unresolved = [];
     try {
       let newId = t.id;
       if (t.id) {
-        const { id, ...rest } = stamped;
-        await updateDoc(doc(db, "tasks", id), { ...rest, updatedAt: serverTimestamp() });
+        // Write ONLY the fields the admin changed, planned against the CURRENT document in a
+        // transaction: concurrent links, blockers, reactions, transitions and assignment
+        // changes by others are kept, and a field both people changed is a conflict.
+        const ref = doc(db, "tasks", t.id);
+        const plan = await runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          const p = planTaskEdit(snap.exists() ? snap.data() : null, edit.baseline || editorSnapshot(t), t, users,
+            { force: edit.force || [], defaultReminders: notifSettings?.defaultReminders });
+          if (p.ok && !p.noop) tx.update(ref, { ...p.update, updatedAt: serverTimestamp() });
+          return p;
+        });
+        if (!plan.ok) {
+          const err = new Error(plan.reason);
+          err.code = `task-edit/${plan.reason}`; err.conflicts = plan.conflicts || [];
+          throw err;
+        }
+        if (plan.noop) { setEditTask(null); flashBanner("No changes to save", "ok"); return; }
+        unresolved = plan.unresolved;
       } else {
+        // Stamp STABLE assignment identity (ownerUid / support[].uid / assigneeUids) from
+        // the current team roster. Duplicate or unmatched names are left unresolved and
+        // surfaced — never silently mapped to the wrong person (an admin can fix the name).
+        const r = withAssigneeUids(t, users);
+        const stamped = r.task; unresolved = r.unresolved;
         const ref = await addDoc(collection(db, "tasks"), {
           ...stamped, comments: [], reactions: {}, activity: [activityEntry("created", me.name)],
           createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
@@ -1558,7 +1580,12 @@ function Board({ profile, isAdmin }) {
       } else if (creating) flashBanner("Content created", "ok", { label: "View", onClick: () => setOpenId(newId) });
       else flashBanner("Changes saved", "ok");
     } catch (e) {
-      flashBanner("Couldn't save — please try again.", "err");
+      const code = String((e && e.code) || "");
+      if (code === "task-edit/conflict") flashBanner("Someone else changed this content while you were editing — review the highlighted fields.", "err");
+      else if (code === "task-edit/trashed" || code === "task-edit/gone") flashBanner("This content was moved to Trash or deleted — your changes were not saved.", "err");
+      else if (code.includes("permission-denied")) flashBanner("You no longer have permission to make these changes — your edits are still in the form.", "err");
+      else if (code.includes("unavailable") || code.includes("failed-precondition")) flashBanner("Couldn't reach the server — your edits are still in the form. Try again when you're back online.", "err");
+      else flashBanner("Couldn't save — please try again.", "err");
       throw e;   // let the editor keep the form open and reset its saving state
     }
   };
@@ -1703,12 +1730,14 @@ function Board({ profile, isAdmin }) {
   // delegates the idempotent/stale/links/append decision to the SHARED core
   // (planTransition) — the identical implementation the emulator concurrency test
   // drives, so there is no simulation drift. Two simultaneous actions can't lose or
-  // duplicate history: Firestore retries the loser on the write conflict, it re-reads
-  // the winner's status, and planTransition returns an idempotent no-op. The appended
+  // duplicate history: the loser's write is either retried by Firestore on the write
+  // conflict or refused by the rules (it was planned from the pre-race state); either
+  // way it is re-run (retryTransitionOnce), re-reads the winner's status, and
+  // planTransition returns an idempotent no-op. The appended
   // entry carries the caller's uid + name + ACTION-SPECIFIC capability + type; the
   // required-link precondition (submit → In Review) is enforced here AND at the rules
   // boundary.
-  const advanceTask = (taskId, opts) =>
+  const advanceTask = (taskId, opts) => retryTransitionOnce(() =>
     runTransaction(db, async (tx) => {
       const ref = doc(db, "tasks", taskId);
       const snap = await tx.get(ref);
@@ -1722,7 +1751,7 @@ function Board({ profile, isAdmin }) {
         updatedAt: serverTimestamp(),
       });
       return { ok: true };
-    });
+    }));
   const runAdvance = async (taskId, opts, okMsg) => {
     showPending("Saving…");
     try {
@@ -1730,6 +1759,7 @@ function Board({ profile, isAdmin }) {
       if (res && res.idempotent) { flashBanner(`Already ${res.current}.`, "ok"); return res; }
       if (!res || !res.ok) {
         flashBanner(res && res.reason === "links" ? "This content is missing a valid required link — add it before it can move forward."
+          : res && res.reason === "invalid-link" ? `The ${LINK_FIELDS[res.key] || "content"} link isn't a valid URL — fix it before moving forward.`
           : res && res.reason === "stale" ? `Already moved to ${res.current} by someone else — refresh to continue.`
           : res && res.reason === "trashed" ? "This content is in Trash — restore it first."
           : "That content no longer exists.", "err");
@@ -1737,13 +1767,21 @@ function Board({ profile, isAdmin }) {
       }
       flashBanner(okMsg, "ok");
       return res;
-    } catch { flashBanner("Something went wrong — please try again.", "err"); }
+    } catch (e) {
+      const why = classifySaveError(e);
+      flashBanner(why === "permission" ? "You don't have permission to do that any more."
+        : why === "unavailable" ? "Couldn't reach the server — nothing was changed. Try again when you're back online."
+        : "Something went wrong — please try again.", "err");
+      return { ok: false, reason: "error" };
+    }
   };
   // Status change that a legal transition permits (assignee/QA/captions per the rules).
   const setStatus = (task, status) => runAdvance(task.id, { fromStatus: task.status, toStatus: status, kind: eventType(status) }, `Moved to ${status}`);
   // The guided workflow action (Start work / Submit for QA / Mark ready / Posted).
   // `extra` carries links / caption / postLink when the step requires them.
-  const runWorkflow = (task, action, extra = {}) => runAdvance(task.id, { fromStatus: task.status, toStatus: action.to, kind: action.kind, extra }, `Moved to ${action.to}`);
+  // `linkEdits` = the user's unsaved content-link edits, merged onto the links read in the
+  // transaction (planTransition) — never a whole links map from client state.
+  const runWorkflow = (task, action, extra = {}, linkEdits) => runAdvance(task.id, { fromStatus: task.status, toStatus: action.to, kind: action.kind, extra, linkEdits }, `Moved to ${action.to}`);
   // QA "request changes": the QA decision (qa === true only — the rules enforce it).
   const qaRequestChanges = (task, note) => runAdvance(task.id, { fromStatus: task.status, toStatus: "Changes Requested", kind: "changes_requested", note }, "Changes requested");
   // Administrative override — a server-controlled callable, NOT a client status
@@ -1755,10 +1793,15 @@ function Board({ profile, isAdmin }) {
     callFunction("adminOverrideStatus", { taskId: task.id, toStatus, reason, requestedChanges }).then((r) => r && r.data),
     `Administratively moved to ${toStatus}`);
   // Collaborative fields any approved member can set from a task's detail view.
-  const setBlocked = async (id, blockedOn) =>
+  // Both RETURN the write promise: the detail view shows "Saved" only once the server has
+  // accepted the write, and reports a rejection. A link is written per key (links.<key>),
+  // so a concurrent edit to another link is never overwritten.
+  const setBlocked = (id, blockedOn) =>
     updateDoc(doc(db, "tasks", id), { blockedOn, updatedAt: serverTimestamp() });
-  const setLinks = async (task, links) =>
-    updateDoc(doc(db, "tasks", task.id), { links, updatedAt: serverTimestamp() });
+  const setLinkField = (id, key, value) => {
+    if (!LINK_KEYS.includes(key)) return Promise.reject(new Error(`unknown link field ${key}`));
+    return updateDoc(doc(db, "tasks", id), { [`links.${key}`]: value, updatedAt: serverTimestamp() });
+  };
   // Comments live in the tasks/{id}/comments subcollection (the canonical store).
   // The author is the trusted signed-in uid — never a client-supplied name — and
   // the timestamp is server-set; rules reject anything else.
@@ -1865,7 +1908,16 @@ function Board({ profile, isAdmin }) {
   const openVisible = openTask && !openTrashed;   // the only case that opens TaskDetail
   // Editor target resolves from ACTIVE tasks only — a trashed id yields undefined,
   // so the editor overlay simply never opens on Trash (see the render guard below).
-  const editTaskObj = editTask && editTask !== "new" ? activeTasks.find(t => t.id === editTask) : null;
+  const liveEditObj = editTask && editTask !== "new" ? activeTasks.find(t => t.id === editTask) : null;
+  // If the task is trashed (or deleted) while its editor is OPEN, keep the editor mounted on
+  // the last known copy so the admin's input isn't lost; saving is then refused with a notice.
+  // Only an editor that was already open for this id can be kept — a deep link to a trashed
+  // task still never opens one.
+  const lastEditObj = useRef(null);
+  if (liveEditObj) lastEditObj.current = liveEditObj;
+  else if (!lastEditObj.current || lastEditObj.current.id !== editTask) lastEditObj.current = null;
+  const editTaskObj = liveEditObj || lastEditObj.current;
+  const editTaskGone = !!editTaskObj && !liveEditObj;
 
   // Admin quick-actions available on every task card + the detail sheet.
   const taskAdmin = useMemo(() => isAdmin ? {
@@ -2062,15 +2114,18 @@ function Board({ profile, isAdmin }) {
           focus={nav.focus} highlightComment={nav.comment}
           onClose={()=>setOpenId(null)}
           onStatus={(s)=>setStatus(openTask, s)}
-          onAction={(action, extra)=>runWorkflow(openTask, action, extra)}
+          onAction={(action, extra, linkEdits)=>runWorkflow(openTask, action, extra, linkEdits)}
           onApprove={()=>setStatus(openTask, "Approved")}
           onAdminOverride={(payload)=>adminOverride(openTask, payload)}
-          onLinks={(links)=>setLinks(openTask, links)}
+          onLinkField={(key, value)=>setLinkField(openTask.id, key, value)}
           onRequestChanges={(note)=>qaRequestChanges(openTask, note)}
           onBlocked={(b)=>setBlocked(openTask.id, b)}
           onComment={(txt, meta)=>addComment(openTask, txt, meta)}
           onReact={(emo)=>toggleReact(openTask, emo)}
           onSaved={()=>flashBanner("Saved just now")}
+          onSaveError={(e)=>{ const why = classifySaveError(e);
+            flashBanner(why === "permission" ? "Couldn't save — you don't have permission to change this any more."
+              : why === "unavailable" ? "Couldn't save — the server couldn't be reached." : "Couldn't save that change — please try again.", "err"); }}
           onDuplicate={isAdmin ? async ()=>{ await duplicateTask(openTask); setOpenId(null); } : undefined}
           onDelete={isAdmin ? ()=>moveToTrash(openTask) : undefined}
           onEdit={()=>setEditTask(openTask)} />
@@ -2104,10 +2159,10 @@ function Board({ profile, isAdmin }) {
           onClose={()=>setEditTask(null)}
           onSave={(t)=>saveTask(t)} onAuto={(t)=>autoAssign(t, users, activeTasks)} />
       ) : (editTask && editTaskObj && (
-        <TaskEditor task={editTaskObj} prefill={editPrefill} users={users} allTasks={activeTasks}
+        <TaskEditor key={editTaskObj.id} task={editTaskObj} gone={editTaskGone} prefill={editPrefill} users={users} allTasks={activeTasks}
           defaultReminders={notifSettings?.defaultReminders}
           onClose={()=>setEditTask(null)}
-          onSave={(t)=>saveTask(t)} onAuto={(t)=>autoAssign(t, users, activeTasks)} />
+          onSave={(t, edit)=>saveTask(t, edit)} onAuto={(t)=>autoAssign(t, users, activeTasks)} />
       ))}
       {editUser && (
         <UserEditor user={editUser} onClose={()=>setEditUser(null)}
@@ -3574,7 +3629,7 @@ function CommentText({ c, users }) {
     : <span key={i}>{s.text}</span>);
 }
 
-function TaskDetail({ task, me, isAdmin, isQA, users, focus, highlightComment, onClose, onStatus, onAction, onApprove, onAdminOverride, onLinks, onRequestChanges, onBlocked, onComment, onReact, onEdit, onDuplicate, onDelete, onSaved }) {
+function TaskDetail({ task, me, isAdmin, isQA, users, focus, highlightComment, onClose, onStatus, onAction, onApprove, onAdminOverride, onLinkField, onRequestChanges, onBlocked, onComment, onReact, onEdit, onDuplicate, onDelete, onSaved, onSaveError }) {
   const [confirmDel, setConfirmDel] = useState(false);   // admin delete confirmation
   // Escape closes the detail overlay — but not while the delete confirmation is
   // up (that alertdialog handles its own Escape first).
@@ -3589,10 +3644,24 @@ function TaskDetail({ task, me, isAdmin, isQA, users, focus, highlightComment, o
   // (minus self); current-task assignees are ranked first in the typeahead.
   const mentionCandidates = useMemo(() => mentionableUsers(users, me), [users, me]);
   const mentionAssignees = useMemo(() => taskAssigneeUids(task), [task]);
-  // Local drafts; persisted on blur. Component is keyed by task id, so these
-  // reset when a new task opens.
-  const [blocked, setBlocked] = useState(task.blockedOn || "");
-  const [links, setLinksDraft] = useState(task.links || {});
+  // Production fields (content links + "Waiting on"): per-field save state, persisted on
+  // blur (src/taskFieldSave.js). Unedited fields follow the live task; edited ones keep their
+  // text until the server accepts the save. The ref mirrors the state so async settles and
+  // snapshot reconciles always start from the latest value. Keyed by task id.
+  const [fields, setFieldsState] = useState(() => initFieldState(task));
+  const fieldsRef = useRef(fields);
+  const setFields = (next) => { fieldsRef.current = next; setFieldsState(next); };
+  const mountedRef = useRef(true);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
+  useEffect(() => { setFields(reconcileFieldState(fieldsRef.current, task)); }, [task.links, task.blockedOn]);
+  const links = linkView(fields);
+  const [advancing, setAdvancing] = useState(false);            // guided action in flight
+  const [offline, setOffline] = useState(typeof navigator !== "undefined" && navigator.onLine === false);
+  useEffect(() => {
+    const on = () => setOffline(false), off = () => setOffline(true);
+    window.addEventListener("online", on); window.addEventListener("offline", off);
+    return () => { window.removeEventListener("online", on); window.removeEventListener("offline", off); };
+  }, []);
   const [showOverride, setShowOverride] = useState(false);      // admin override panel revealed
   const [overrideTo, setOverrideTo] = useState("");             // destination status
   const [overrideReason, setOverrideReason] = useState("");     // required audit reason
@@ -3659,12 +3728,29 @@ function TaskDetail({ task, me, isAdmin, isQA, users, focus, highlightComment, o
   // #12 — auto-saves surface a global "✓ Saved just now" banner (always visible,
   // whichever field was edited), via the parent.
   const flashSaved = () => onSaved && onSaved();
-  // Persist a text field on blur, but ONLY when the trimmed value actually
-  // changed — whitespace-only edits don't count and don't flash "saved".
-  const commit = (orig, next, saveFn) => {
-    const a = (orig || "").trim(), b = (next || "").trim();
-    if (a === b) return;
-    saveFn(b); flashSaved();
+  // Persist one production field on blur, ONLY when its trimmed value differs from the live
+  // value (focus/blur or whitespace never writes). "Saved" is shown only after the server
+  // accepts the write; a rejection keeps the text, shows the reason and offers Retry. A
+  // response for an older save of the same field is ignored (settleFieldSave).
+  const saveField = async (field) => {
+    const plan = planFieldSave(fieldsRef.current, field, task);
+    if (plan.skip) { if (plan.state) setFields(plan.state); return; }
+    setFields(plan.state);
+    try {
+      await (field === "blockedOn" ? onBlocked(plan.value) : onLinkField(field.slice("links.".length), plan.value));
+      if (mountedRef.current) setFields(settleFieldSave(fieldsRef.current, field, plan.seq, true));
+      if (mountedRef.current && fieldsRef.current[field].seq === plan.seq) flashSaved();
+    } catch (e) {
+      if (mountedRef.current) setFields(settleFieldSave(fieldsRef.current, field, plan.seq, false, classifySaveError(e)));
+      else onSaveError && onSaveError(e);   // closed meanwhile (e.g. moved to Trash): still reported
+    }
+  };
+  const fieldStatus = (field) => {
+    const st = fields[field];
+    if (st.status === "saving") return <div className="sb-urlhint" role="status">{offline ? "Saving — will sync when you're back online…" : "Saving…"}</div>;
+    if (st.status === "failed") return <div className="sb-fielderr" role="alert">{SAVE_ERROR_TEXT[st.error] || SAVE_ERROR_TEXT.other} Your text is kept.{" "}
+      <button type="button" className="sb-fieldlink" onClick={() => saveField(field)} disabled={!canEditProd}>Retry</button></div>;
+    return null;
   };
   const copyUrl = async (key, url) => {
     try { await navigator.clipboard.writeText(url); setCopiedKey(key); setTimeout(()=>setCopiedKey(""), 1600); } catch {}
@@ -3703,32 +3789,29 @@ function TaskDetail({ task, me, isAdmin, isQA, users, focus, highlightComment, o
   // revision guidance (a legacy override without instructions shows a neutral note).
   const changeRequest = latestChangeRequest(task);
   const lastFeedback = changeRequest ? changeRequest.text : undefined;
-  // Persist a content-link edit, but only if it's a valid URL (or cleared) AND
-  // actually changed (trailing/whitespace-only edits don't count). The UrlInput
-  // shows the inline "not a valid URL" error itself. #6/#12
-  const saveLinks = (next, key) => {
-    setLinksDraft(next);
-    const v = key ? (next[key] || "").trim() : "";
-    if (key && v && !isValidUrl(v)) return;          // invalid — don't persist junk
-    const prev = key ? (task.links?.[key] || "").trim() : "";
-    if (key && v === prev) return;                    // nothing actually changed
-    onLinks(next); flashSaved();
-  };
+
   const tm = (t) => typeof t === "number" ? formatDateTime(t) : t;
 
-  // Run the guided action, enforcing its preconditions (same gates as the rules).
-  const doAction = () => {
-    if (!action) return;
+  // Run the guided action, enforcing its preconditions (same gates as the rules). One at a
+  // time: the button is disabled until the transition settles.
+  const doAction = async () => {
+    if (!action || advancing) return;
+    // Unsaved link edits travel WITH the status change (one atomic transaction, validated
+    // against the links read in it), so the status never advances without its deliverable
+    // link and another person's newer link is never reverted.
+    const edits = action.requiresLinks ? pendingLinkEdits(fieldsRef.current) : {};
     if (action.requiresLinks) {
+      const bad = Object.keys(edits).filter((k) => edits[k] && !isValidUrl(edits[k]));
+      if (bad.length) { setWarn(`Fix the ${bad.map(k=>LINK_FIELDS[k]).join(", ")} link first — it isn't a valid URL.`); return; }
       const miss = missingLinks({ ...task, links });
       if (miss.length) { setWarn(`Add the required content link${miss.length>1?"s":""} first: ${miss.map(k=>LINK_FIELDS[k]).join(", ")}.`); return; }
     }
     setWarn("");
-    const extra = {};
-    // Persist the CURRENT link draft together with the status change — one atomic
-    // submit, so status never advances to QA without its deliverable link.
-    if (action.requiresLinks) extra.links = { ...links };
-    onAction(action, extra);
+    setAdvancing(true);
+    try {
+      const res = await onAction(action, {}, Object.keys(edits).length ? edits : undefined);
+      if (res && res.ok && !res.idempotent && mountedRef.current) setFields(markLinksSaved(fieldsRef.current, edits));
+    } finally { if (mountedRef.current) setAdvancing(false); }
   };
 
   return (
@@ -3812,8 +3895,8 @@ function TaskDetail({ task, me, isAdmin, isQA, users, focus, highlightComment, o
               Mark ready to post / Mark as posted). */}
           {action && (
             <div style={{marginBottom:14}}>
-              <button className="sb-btn" onClick={doAction} disabled={submitBlocked}
-                aria-describedby={submitBlocked ? "sb-submit-hint" : undefined}>{action.label}</button>
+              <button className="sb-btn" onClick={doAction} disabled={submitBlocked || advancing} aria-busy={advancing || undefined}
+                aria-describedby={submitBlocked ? "sb-submit-hint" : undefined}>{advancing ? "Saving…" : action.label}</button>
               {submitBlocked && <div className="sb-lerr" id="sb-submit-hint" style={{marginTop:8}}>{submitHint}</div>}
               {warn && <div className="sb-lerr" style={{marginTop:8}}>{warn}</div>}
             </div>
@@ -3869,9 +3952,10 @@ function TaskDetail({ task, me, isAdmin, isQA, users, focus, highlightComment, o
                 <div className="sb-field" key={k}>
                   <label htmlFor={"lk-"+k}>{LINK_FIELDS[k]}{required.includes(k) && <span style={{color:"var(--red)"}}> *</span>}</label>
                   <UrlInput id={"lk-"+k} value={val} ariaLabel={LINK_FIELDS[k]} placeholder="https://drive.google.com/…"
-                    disabled={!canEditProd}
-                    onChange={nv=>setLinksDraft({...links, [k]: nv})}
-                    onBlur={()=>saveLinks({ ...links, [k]: (links[k]||"").trim() }, k)} />
+                    disabled={!canEditProd} loading={fields["links."+k].status === "saving"}
+                    onChange={nv=>setFields(editField(fieldsRef.current, "links."+k, nv))}
+                    onBlur={()=>saveField("links."+k)} />
+                  {fieldStatus("links."+k)}
                 </div>
               );
             })}
@@ -3880,9 +3964,10 @@ function TaskDetail({ task, me, isAdmin, isQA, users, focus, highlightComment, o
           {/* Waiting on (blocker) — editable while the task is live. */}
           {task.status!=="Posted" && (
             <div className="sb-field"><label htmlFor="td-blocked">Waiting on (leave blank if not blocked)</label>
-              <input id="td-blocked" value={blocked} onChange={e=>setBlocked(e.target.value)} disabled={!canEditProd}
-                onBlur={()=>commit(task.blockedOn, blocked, v=>onBlocked(v))}
+              <input id="td-blocked" value={fields.blockedOn.value} onChange={e=>setFields(editField(fieldsRef.current, "blockedOn", e.target.value))} disabled={!canEditProd}
+                onBlur={()=>saveField("blockedOn")}
                 placeholder="e.g. Pastor's approval, David's graphics" />
+              {fieldStatus("blockedOn")}
             </div>
           )}
 
@@ -4273,20 +4358,18 @@ function ReminderSheet({ reminders, defaults, postDate, onChange, onClose }) {
   );
 }
 
-function TaskEditor({ task, prefill, users, allTasks, defaultReminders, onClose, onSave, onAuto }) {
+function TaskEditor({ task, gone = false, prefill, users, allTasks, defaultReminders, onClose, onSave, onAuto }) {
+  // Existing task: the baseline is the form's starting values (src/taskEdit.js), kept so a
+  // save writes only what changed here and detects what others changed meanwhile.
+  const baselineRef = useRef(null);
   const [f, setF] = useState(() => {
-    // Edit the RAW stored title (not the Title-Cased display value), and never
-    // carry the display-only `_rawTitle` field into the saved document.
-    const { _rawTitle, ...editable } = task || {};
-    const base = task ? { ...editable, title: _rawTitle ?? task.title } : {
+    if (task) { baselineRef.current = editorSnapshot(task, { defaultReminders }); return { ...baselineRef.current }; }
+    const base = {
       title:"", type:"", location:"", owner:"", ownerSuggested:"",   // #1/#2 — nothing pre-selected
       shootDate:"", postDate:"", status:"Planned", priority:"Medium",
       blockedOn:"", brief:"", relatedEvent:"", link:"", notes:"", support:[], links:{},
       ...(prefill || {}),
     };
-    // #11 — merge legacy "Creative brief" + "Notes" into one "Brief & Notes" field.
-    if (task && task.notes && !String(base.brief || "").includes(task.notes))
-      base.brief = [base.brief, task.notes].filter(Boolean).join("\n\n");
     base.notes = "";
     if (!base.reminders || !base.reminders.length)
       base.reminders = (defaultReminders && defaultReminders.length) ? defaultReminders : DEFAULT_REMINDERS;
@@ -4427,13 +4510,25 @@ function TaskEditor({ task, prefill, users, allTasks, defaultReminders, onClose,
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [requestClose, remOpen, crewWarn]);
-  const doSave = async (withSoloOwner) => {
+  // Fields someone else changed while this editor was open (save refused; see src/taskEdit.js).
+  const [conflicts, setConflicts] = useState(null);
+  const doSave = async (withSoloOwner, force = []) => {
+    if (gone) return;
     // #2 — with no crew, the owner becomes the sole lead (Lead Designer / Content Lead).
     const payload = withSoloOwner && hasOwner ? { ...f, support: [soloCrewFor(f.type, f.owner)] } : f;
-    setSaving(true);
+    setSaving(true); setConflicts(null);
     savedRef.current = true;                          // pre-clear so the close nav passes the guard
-    try { await onSave(payload); }
-    catch { savedRef.current = false; setSaving(false); }   // save failed → re-arm the guard
+    try { await onSave(payload, task ? { baseline: baselineRef.current, force } : undefined); }
+    catch (e) {
+      savedRef.current = false; setSaving(false);     // save failed → re-arm the guard, keep the form
+      if (e && e.code === "task-edit/conflict") setConflicts(e.conflicts);
+    }
+  };
+  const keepMine = () => doSave(false, conflicts.map((c) => c.key));
+  const useTheirs = (c) => {
+    const r = acceptTheirs(f, baselineRef.current, c);
+    baselineRef.current = r.baseline; setF(r.form);
+    setConflicts((cs) => { const rest = (cs || []).filter((x) => x.key !== c.key); return rest.length ? rest : null; });
   };
   const trySave = () => {
     setAttempted(true);
@@ -4583,7 +4678,16 @@ function TaskEditor({ task, prefill, users, allTasks, defaultReminders, onClose,
           </div>}
           {attempted && validationMsg &&
             <div className="sb-footmsg" role="alert">{validationMsg}</div>}
-          <button className="sb-btn sb-footbtn" disabled={saving || (task && !isDirty)} onClick={trySave}>
+          {gone && <div className="sb-footmsg" role="alert">This content was moved to Trash or deleted while you were editing. Your changes can't be saved — copy anything you need, then close.</div>}
+          {conflicts && conflicts.length > 0 && <div className="sb-footmsg" role="alert">
+            <div>Someone else changed {conflicts.map((c) => EDITOR_FIELD_LABELS[c.key] || c.key).join(", ")} while you were editing. Nothing was saved.</div>
+            <div style={{display:"flex", flexWrap:"wrap", gap:8, marginTop:6}}>
+              {conflicts.map((c) => <button key={c.key} type="button" className="sb-btn ghost compact" disabled={saving} onClick={()=>useTheirs(c)}>
+                Use their {(EDITOR_FIELD_LABELS[c.key] || c.key).toLowerCase()}</button>)}
+              <button type="button" className="sb-btn compact" disabled={saving} onClick={keepMine}>Keep mine and save</button>
+            </div>
+          </div>}
+          <button className="sb-btn sb-footbtn" disabled={saving || gone || (task && !isDirty)} onClick={trySave}>
             {saving ? "Saving…" : task ? "Save changes" : "Create content"}</button>
         </div>
       </div>

@@ -131,3 +131,41 @@ test("planTransition · QA approval of a legacy In Review record with an invalid
   const bounce = planTransition(legacy, { fromStatus: "In Review", toStatus: "Changes Requested", kind: "changes_requested", actor: { ...actor, cap: "qa" } });
   assert.equal(bounce.ok, true);
 });
+
+/* ---- finding 1.2: a transition carries only the user's link EDITS, merged onto fresh links ---- */
+const submitter = { uid: "m", name: "Mel Member", cap: "member" };
+const posterTask = (over = {}) => ({ type: "Poster", status: "In Progress", activity: [{ type: "started" }],
+  links: { ig: "https://x.com/ig-old", landscape: "https://x.com/land-NEW-by-B" }, ...over });
+const submitWith = (cur, linkEdits) => planTransition(cur, { fromStatus: "In Progress", toStatus: "In Review", kind: "qa_sent", actor: submitter, linkEdits });
+
+test("1.2 · link edits merge onto the CURRENT links: a co-assignee's newer link is kept", () => {
+  const plan = submitWith(posterTask(), { ig: "https://x.com/ig-A" });
+  assert.equal(plan.ok, true);
+  assert.deepEqual(plan.update.links, { ig: "https://x.com/ig-A", landscape: "https://x.com/land-NEW-by-B" });
+  assert.equal(plan.update.activity.length, 2, "exactly one activity entry appended");
+});
+
+test("1.2 · an invalid link edit (even an optional one) is refused and nothing is written", () => {
+  const plan = planTransition({ type: "Reel", status: "In Progress", links: { video: "https://x.com/v" } },
+    { fromStatus: "In Progress", toStatus: "In Review", kind: "qa_sent", actor: submitter, linkEdits: { photos: "not a url" } });
+  assert.deepEqual(plan, { ok: false, reason: "invalid-link", key: "photos" });
+  assert.equal(submitWith(posterTask(), { evil: "https://x.com" }).reason, "invalid-link", "unknown link keys are refused");
+});
+
+test("1.2 · link edits are stored trimmed; a required link supplied only by the edit satisfies the gate", () => {
+  const plan = submitWith(posterTask({ links: { landscape: "https://x.com/l" } }), { ig: "  https://x.com/ig  " });
+  assert.equal(plan.ok, true);
+  assert.equal(plan.update.links.ig, "https://x.com/ig");
+  assert.equal(submitWith(posterTask({ links: { landscape: "https://x.com/l" } }), {}).reason, "links");
+  // a required link someone else CLEARED meanwhile (not in my edits) blocks the submit
+  assert.equal(submitWith(posterTask({ links: { ig: "https://x.com/ig", landscape: "" } }), { ig: "https://x.com/ig2" }).reason, "links");
+});
+
+test("1.2 · idempotent / stale / trashed plans ignore link edits; no edits = links untouched", () => {
+  assert.equal(submitWith(posterTask({ status: "In Review" }), { ig: "bad" }).idempotent, true);
+  assert.equal(submitWith(posterTask({ status: "Planned" }), { ig: "https://x.com/a" }).reason, "stale");
+  assert.equal(submitWith(posterTask({ deletedAt: 1 }), { ig: "https://x.com/a" }).reason, "trashed");
+  const plain = submitWith(posterTask(), undefined);
+  assert.equal(plain.ok, true);
+  assert.ok(!("links" in plain.update), "a transition without edits never rewrites links");
+});
