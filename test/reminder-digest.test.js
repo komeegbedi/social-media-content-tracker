@@ -66,3 +66,43 @@ test("a digest for a removed recipient is closed out, not retried forever", asyn
   assert.equal(r.sent, 0);
   assert.equal((await getDigest("ghost")).status, "sent");
 });
+
+/* ---- Finding 4.3: eligibility and task state are re-checked when the digest is SENT ---- */
+test("4.3: a digest is not emailed to a recipient who became ineligible or turned email/reminders off", async () => {
+  const cases = [
+    ["disabled", { uid: "d1", name: "D", status: "approved", disabled: true, email: "d@example.com" }, "ineligible-recipient"],
+    ["became QA", { uid: "d2", name: "Q", status: "approved", qa: true, email: "q@example.com" }, "ineligible-recipient"],
+    ["removed (tombstone)", { uid: "d3", name: "R", status: "removed", disabled: true }, "ineligible-recipient"],
+    ["email off", { uid: "d4", name: "E", status: "approved", email: "e@example.com", notifPrefs: { email: false } }, "email-off"],
+    ["reminders off", { uid: "d5", name: "F", status: "approved", email: "f@example.com", notifPrefs: { perType: { reminder: false } } }, "type-off"],
+  ];
+  const users = Object.fromEntries(cases.map(([, u]) => [u.uid, u]));
+  for (const [, u] of cases) await enqueueDigestItem(u.uid, DAY, { taskId: "t1", title: "X", dueText: "due" });
+  let calls = 0;
+  await flushDigests({ byUid: users, send: async () => { calls++; return { status: "sent" }; } });
+  assert.equal(calls, 0, "nothing is sent");
+  for (const [label, u, note] of cases) {
+    const d = await getDigest(u.uid);
+    assert.equal(d.status, "skipped", label);
+    assert.equal(d.note, note, label);
+  }
+});
+
+test("4.3: tasks trashed or Posted since the reminder are left out; nothing left → no email", async () => {
+  await db.doc("tasks/t1").set({ title: "X", status: "In Progress" });
+  await db.doc("tasks/t3").set({ title: "Z", status: "Posted" });
+  await db.doc("tasks/t4").set({ title: "W", status: "In Progress", deletedAt: new Date() });
+  await enqueueDigestItem("u1", DAY, { taskId: "t1", title: "X", dueText: "due" });
+  await enqueueDigestItem("u1", DAY, { taskId: "t3", title: "Z", dueText: "due" });
+  await enqueueDigestItem("u1", DAY, { taskId: "t4", title: "W", dueText: "due" });
+  const seen = [];
+  await flushDigests({ byUid, send: async ({ items }) => { seen.push(items.map((i) => i.taskId)); return { status: "sent" }; } });
+  assert.deepEqual(seen, [["t1"]]);
+
+  await col().doc(digestId("u1", DAY)).delete();
+  await enqueueDigestItem("u1", DAY, { taskId: "t3", title: "Z", dueText: "due" });
+  let calls = 0;
+  await flushDigests({ byUid, send: async () => { calls++; return { status: "sent" }; } });
+  assert.equal(calls, 0);
+  assert.equal((await getDigest("u1")).note, "no-active-items");
+});

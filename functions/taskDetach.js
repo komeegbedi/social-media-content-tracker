@@ -1,11 +1,11 @@
 /* ===================================================================
    Task detachment for user removal — the tasks_detached saga phase.
 
-   Legacy model note: tasks reference people by DISPLAY NAME (task.owner is a
-   name; task.support is [{name,...}]). There are no owner uids yet (the ownerUid
-   migration is roadmapped), so detachment matches on the removed user's name —
-   preserved on the tombstone precisely so this still resolves. When stable uids
-   land on tasks, this switches to uid matching.
+   Identity: a task's people are matched by UID (ownerUid, support[].uid) and,
+   for legacy tasks, by DISPLAY NAME (task.owner, support[].name) — the removed
+   user's name is preserved on the tombstone precisely so legacy tasks still
+   resolve. detachPatch keeps ownerUid and the authoritative assigneeUids set
+   in step.
 
    Posted tasks are HISTORY and are never touched — the removed user stays in the
    record of what shipped. Only active staffing is changed.
@@ -16,10 +16,23 @@
    =================================================================== */
 const { FieldValue } = require("./lib");
 
+/* Why `u` can't take over production work, or null. Mirrors isAssignable in
+   src/data.js (an approved production member — never QA, Admin+QA included — who
+   is available) plus the server's kill switch (`disabled`). */
+function reassignTargetIssue(u) {
+  if (!u) return ["invalid-argument", "The person to reassign work to wasn't found."];
+  if (u.disabled === true || !(u.status === "approved" || u.role === "admin"))
+    return ["failed-precondition", "You can only reassign work to an active team member."];
+  if (u.qa === true) return ["failed-precondition", "QA reviewers can't take production work. Choose a production team member."];
+  if (u.available === false) return ["failed-precondition", "That person is marked unavailable. Choose someone available, or keep the tasks unassigned."];
+  return null;
+}
+
 /* Pure policy validation. policy = { mode:"reassign"|"unassign", reassignToUid? }.
    Returns { ok, resolvedTargetName } | { error:[httpsCode,message] }. Absent →
    the safe default (unassign). Server-resolves the reassignment target's NAME
-   (the legacy task key) from its uid, and refuses an inactive/removed target. */
+   (the legacy task key) from its uid, and refuses a target who can't take
+   production work (reassignTargetIssue). */
 function validatePolicy(policy, byUid, removedUid) {
   const mode = (policy && policy.mode) || "unassign";
   if (mode !== "reassign" && mode !== "unassign")
@@ -29,9 +42,8 @@ function validatePolicy(policy, byUid, removedUid) {
   if (!uid) return { error: ["invalid-argument", "The person to reassign work to wasn't found."] };
   if (uid === removedUid) return { error: ["failed-precondition", "You can't reassign work to the person being removed."] };
   const u = byUid ? byUid[uid] : null;
-  if (!u) return { error: ["invalid-argument", "The person to reassign work to wasn't found."] };
-  if (u.disabled === true || !(u.status === "approved" || u.role === "admin"))
-    return { error: ["failed-precondition", "You can only reassign work to an active team member."] };
+  const issue = reassignTargetIssue(u);
+  if (issue) return { error: issue };
   return { ok: true, resolvedTargetName: u.name || "" };
 }
 
@@ -65,35 +77,46 @@ function detachPatch(task, userName, mode, resolvedTargetName, removedUid, resol
 }
 
 /* Chunked, resumable detach. Cursor is persisted on the op doc and advanced in the
-   same batch as the chunk's task writes. `hooks.afterChunk` is a test seam for the
-   crash-between-chunks case. */
+   same batch as the chunk's task writes. Each task write is conditional on the
+   task not having changed since this chunk read it (lastUpdateTime): if an admin
+   edits one of the tasks meanwhile, the whole chunk (cursor included) is refused
+   and re-read, so their edit is never overwritten by a patch computed from the
+   older copy. `hooks.afterChunk` / `hooks.beforeCommit` are test seams. */
+const MAX_CHUNK_ATTEMPTS = 5;
+const isConflict = (e) => e && (e.code === 9 || e.code === 10 || e.code === "failed-precondition" || e.code === "aborted");
 async function detachTasks({ db, opRef, userName, mode, resolvedTargetName, removedUid, resolvedTargetUid, page = 400, hooks = {} }) {
   let cursor = (await opRef.get()).data().taskCursor || null;
   for (;;) {
-    let q = db.collection("tasks").orderBy("__name__").limit(page);
-    if (cursor) q = q.startAfter(cursor);
-    const snap = await q.get();
-    if (snap.empty) break;
+    let snap;
+    for (let attempt = 1; ; attempt++) {
+      let q = db.collection("tasks").orderBy("__name__").limit(page);
+      if (cursor) q = q.startAfter(cursor);
+      snap = await q.get();
+      if (snap.empty) break;
 
-    const batch = db.batch();
-    for (const doc of snap.docs) {
-      const t = doc.data();
-      if (t.status === "Posted") continue;              // history — never touched
-      // A trashed task is inactive and its data is preserved AS-IS while in Trash —
-      // detachment leaves its owner/crew untouched. Consequence (documented): if the
-      // content is later RESTORED after this user was removed, it re-enters active
-      // views still showing the removed (disabled) person; the admin then reassigns
-      // it through the normal owner/crew flow, exactly like any restored content.
-      if (t.deletedAt) continue;
-      const patch = detachPatch(t, userName, mode, resolvedTargetName, removedUid, resolvedTargetUid);
-      if (patch) { patch.updatedAt = FieldValue.serverTimestamp(); batch.update(doc.ref, patch); }
+      const batch = db.batch();
+      for (const doc of snap.docs) {
+        const t = doc.data();
+        if (t.status === "Posted") continue;              // history — never touched
+        // A trashed task is inactive and its data is preserved AS-IS while in Trash —
+        // detachment leaves its owner/crew untouched. Consequence (documented): if the
+        // content is later RESTORED after this user was removed, it re-enters active
+        // views still showing the removed (disabled) person; the admin then reassigns
+        // it through the normal owner/crew flow, exactly like any restored content.
+        if (t.deletedAt) continue;
+        const patch = detachPatch(t, userName, mode, resolvedTargetName, removedUid, resolvedTargetUid);
+        if (patch) { patch.updatedAt = FieldValue.serverTimestamp(); batch.update(doc.ref, patch, { lastUpdateTime: doc.updateTime }); }
+      }
+      batch.update(opRef, { taskCursor: snap.docs[snap.docs.length - 1].id, updatedAt: FieldValue.serverTimestamp() });
+      if (hooks.beforeCommit) await hooks.beforeCommit(attempt);
+      try { await batch.commit(); break; }                 // writes + cursor advance are atomic
+      catch (e) { if (!isConflict(e) || attempt >= MAX_CHUNK_ATTEMPTS) throw e; }   // a task changed → re-read this chunk
     }
+    if (snap.empty) break;
     cursor = snap.docs[snap.docs.length - 1].id;
-    batch.update(opRef, { taskCursor: cursor, updatedAt: FieldValue.serverTimestamp() });
-    await batch.commit();                                // writes + cursor advance are atomic
     if (hooks.afterChunk) await hooks.afterChunk();
-    if (snap.size < page) break;                         // last page
+    if (snap.size < page) break;                           // last page
   }
 }
 
-module.exports = { validatePolicy, detachPatch, detachTasks };
+module.exports = { validatePolicy, reassignTargetIssue, detachPatch, detachTasks };

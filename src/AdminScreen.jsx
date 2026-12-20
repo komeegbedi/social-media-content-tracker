@@ -17,7 +17,7 @@ import {
 } from "@heroicons/react/24/outline";
 import {
   ADMIN_FILTERS, PEOPLE_FILTERS, adminHealth, adminNeedsAttention, adminReadyToMove,
-  applyAdminFilter, applyPeopleFilter, daysTo, fmt, groupPeople, initials, isAvailable,
+  applyAdminFilter, applyPeopleFilter, daysTo, fmt, groupPeople, initials, isActiveUser, isAssignable, isAvailable,
   matchTier, occurrenceContentCount, parseCSV, pendingMatches, recentActivity, reconcileNames,
   roleChips, rowToTask, searchPeople, searchTasks, sheetCsvUrl, sortTasks, statusClass,
   taskProblem, typeClass, userActiveTasks, userDepartments, taskDeletionSummary,
@@ -864,8 +864,11 @@ function AdminPeople({ users, tasks, focusUser, onEditUser, onDeleteUser, onRemo
    releases active work — historical attribution is kept. The copy states this plainly
    and lets the admin reassign the person's active work or leave it for pickup. */
 function RemoveUserModal({ user, tasks, team, onClose, onConfirm }) {
-  const owned = tasks.filter(t => t.owner === user.name && t.status !== "Posted");
-  const others = team.filter(u => u.name !== user.name);
+  // Owned by uid (rename-safe); the legacy owner-name match only for tasks without uid identity.
+  const owned = tasks.filter(t => t.status !== "Posted" && !t.deletedAt
+    && (t.ownerUid ? t.ownerUid === user.id : (!Array.isArray(t.assigneeUids) && t.owner === user.name)));
+  // Only people who can take production work (the server enforces the same rule).
+  const others = team.filter(u => u.id !== user.id && isActiveUser(u) && isAssignable(u));
   const [mode, setMode] = useState("unassign");
   const [target, setTarget] = useState(others[0]?.id || ""); // uid — the stable identity the server validates
   const [busy, setBusy] = useState(false);

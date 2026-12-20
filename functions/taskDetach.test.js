@@ -73,3 +73,21 @@ test("detachPatch: matches by UID even if the display name changed (rename-safe)
   assert.ok(p, "still detached via uid");
   assert.equal(p.ownerUid, "");
 });
+
+/* ---- Finding 4.4: the reassignment target must be able to take production work ---- */
+test("4.4: validatePolicy refuses a QA reviewer (Admin+QA too) or an unavailable member as the target", () => {
+  const people = {
+    qa: { uid: "qa", name: "Quinn", status: "approved", qa: true },
+    adminQa: { uid: "adminQa", name: "Ari", role: "admin", status: "approved", qa: true },
+    away: { uid: "away", name: "Ava", status: "approved", available: false },
+    pending: { uid: "pending", name: "Pat", status: "pending" },
+    admin: { uid: "admin", name: "Ada", role: "admin", status: "approved" },
+    member: { uid: "member", name: "Mel", status: "approved" },
+  };
+  for (const uid of ["qa", "adminQa", "away", "pending"]) {
+    const r = validatePolicy({ mode: "reassign", reassignToUid: uid }, people, "gone");
+    assert.equal(r.error && r.error[0], "failed-precondition", uid);
+  }
+  assert.deepEqual(validatePolicy({ mode: "reassign", reassignToUid: "admin" }, people, "gone"), { ok: true, resolvedTargetName: "Ada" }, "Admin without QA has production authority");
+  assert.deepEqual(validatePolicy({ mode: "reassign", reassignToUid: "member" }, people, "gone"), { ok: true, resolvedTargetName: "Mel" });
+});

@@ -164,7 +164,8 @@ outcome) is an **administrative override**, available only through the
 - **Production authority** (`pCanAdvanceProduction` in `firestore.rules`) = admin, or an approved non-QA assignee. So a non-admin QA user can't do production work even if assigned, but Admin+QA can, through the admin axis.
 - **Staffing eligibility** is separate: `isProductionMember` / `isAssignable` (`src/data.js`) exclude every QA user, admins included, from crew pickers, auto-assignment and capacity. `qaInvariantOk` forbids `skills` on a QA profile.
 - Production authority is by uid: `assigneeUids` absent → legacy owner-name fallback; present (even `[]`) → uid only. A valid stored uid is kept across renames rather than re-derived from the name (`functions/assignmentIdentity.js`).
-- Server paths re-resolve identity rather than trusting client uids: `bulkAssign`, assignment notifications (`functions/assignmentRecipients.js`). Ambiguous or ineligible names are left unresolved and reported.
+- Server paths re-resolve identity rather than trusting client uids: `bulkAssign`, assignment notifications (`functions/assignmentRecipients.js`), reminder owner/crew recipients (`resolveTaskRecipients` in `functions/lib.js`, via `functions/assignmentIdentity.js`). Ambiguous or ineligible names are left unresolved and reported.
+- A removal's reassignment target must be able to take production work (`reassignTargetIssue` in `functions/taskDetach.js`, mirroring `isAssignable`). It's checked when the removal is requested and again when the tasks are moved; if the target is no longer eligible then, the tasks are left unassigned and the callable reports `reassignFallback`.
 - Clients can create tasks or change assignment fields only as an admin.
 
 ### 4.3 Account lifecycle
@@ -199,7 +200,7 @@ outcome) is an **administrative override**, available only through the
 
 - In-app notifications are the record. Push and email are on by default and can be switched off per user (`notifPrefs`; missing = on: `prefsAllow`, `pushAllow`, `emailAllow` in `functions/lib.js`). Per-type opt-out suppresses a user-controllable type entirely; catalog-required types (e.g. registration, approval) bypass per-type opt-out.
 - Eligibility per type is in `NOTIF_APPLIES` (user-controllable types) and `REQUIRED_APPLIES` (catalog-required types), both in `functions/notificationPolicy.js`. Channels per type are in `NOTIFY_POLICY` (`functions/lib.js`). By default only `changes`, `account_approved` and `account_pending` include email; reminders can also produce a daily digest email (`sendDigestEmail`). Callers may override channels.
-- Delivery is per channel with leases (`functions/deliveryCore.js`) and deterministic notification ids. `retryDeliveries`, `dispatchReminders`, `weeklyTaskCheck` and `cleanupRetention` are scheduled with `maxInstances: 1`.
+- Delivery is per channel with leases (`functions/deliveryCore.js`) and deterministic notification ids. Every attempt, retries included, re-checks the recipient's current eligibility and per-type and channel prefs (`deliverToUser` in `functions/lib.js`); the reminder digest re-checks them when it's sent (`flushDigests`). `retryDeliveries`, `dispatchReminders`, `weeklyTaskCheck` and `cleanupRetention` are scheduled with `maxInstances: 1`.
 - Email quota (`functions/emailQuota.js`): app-owned monthly and daily caps (defaults 2,800 and 90 recipients per UTC period), with priority shedding. Quota and incident requirements are in SECURITY.md §7.
 
 ---

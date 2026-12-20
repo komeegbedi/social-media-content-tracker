@@ -13,7 +13,7 @@
    attribution while stripping every access/operational field.
    =================================================================== */
 const { FieldValue } = require("./lib");
-const { detachTasks } = require("./taskDetach");
+const { detachTasks, reassignTargetIssue } = require("./taskDetach");
 
 const removalOpId = (uid) => `remove_${uid}`;
 
@@ -106,16 +106,34 @@ async function runRemoval({ db, opRef, targetUid, targetName, removedBy, disable
     phase = "tokens_cleared";
   }
   if (phase === "tokens_cleared") {
+    // The reassignment target is re-checked NOW (the op may be resumed long after it
+    // was requested; the person may since have been disabled, removed, made QA or
+    // marked unavailable). Decided ONCE and stored on the op, so every chunk —
+    // including after a crash — applies the same decision. An ineligible target
+    // falls back to unassign (owner "Pending"), recorded as reassignFallback.
+    let decision = op.detachDecision;
+    if (!decision) {
+      const mode = (op.policy && op.policy.mode) || "unassign";
+      const toUid = (op.policy && op.policy.reassignToUid) || null;
+      decision = { mode: "unassign", targetUid: null, targetName: null };
+      if (mode === "reassign" && toUid) {
+        const t = await db.doc(`users/${toUid}`).get();
+        const issue = reassignTargetIssue(t.exists ? t.data() : null);
+        if (issue) decision.fallback = issue[1];
+        else decision = { mode: "reassign", targetUid: toUid, targetName: (t.data().name) || op.resolvedTargetName || "" };
+      }
+      await opRef.update({ detachDecision: decision, ...(decision.fallback ? { reassignFallback: decision.fallback } : {}), updatedAt: FieldValue.serverTimestamp() });
+    }
     // Chunked, resumable detach from ACTIVE tasks (posted history preserved).
     // A crash mid-detach keeps the phase here and resumes from the cursor.
     await detachTasks({
       db, opRef, userName: name,
-      mode: (op.policy && op.policy.mode) || "unassign",
-      resolvedTargetName: op.resolvedTargetName || null,
+      mode: decision.mode,
+      resolvedTargetName: decision.targetName,
       // Stable identity: match the removed user by uid (rename-safe) and stamp the
       // reassignment target's uid so assigneeUids stays correct after removal.
       removedUid: targetUid,
-      resolvedTargetUid: (op.policy && op.policy.reassignToUid) || null,
+      resolvedTargetUid: decision.targetUid,
       hooks: { afterChunk: hooks.afterChunk },
     });
     await opRef.update({ phase: "tasks_detached", updatedAt: FieldValue.serverTimestamp() });
