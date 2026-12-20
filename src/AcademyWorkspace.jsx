@@ -28,10 +28,12 @@ import {
   InformationCircleIcon, CloudArrowUpIcon, NoSymbolIcon, FolderIcon, QueueListIcon,
 } from "@heroicons/react/24/outline";
 import { BusyButton, Skeleton } from "./loading.jsx";
+import { runPublishPhases } from "./academyPublishFlow.js";
 import { useMediaQuery } from "./overlay.jsx";
 import { Toggle } from "./controls.jsx";
 import { ConfirmDialog } from "./App.jsx";
-import { useBlocker, useNavigate } from "react-router-dom";
+import { useBlocker, useLocation } from "react-router-dom";
+import { UNSAVED_STATES, shouldHoldLeave, heldStep } from "./academyLeaveGuard.js";
 import { learnManagePath, learnPreviewPath, learnPath, learnCategoryPath, learnPreviewCategoryPath } from "./nav.js";
 import {
   ACADEMY_LEVELS, LESSON_KINDS, lessonKindMeta, mergeCategories, categoryIn, isAcademyAdmin, isAcademyEditor,
@@ -169,47 +171,54 @@ function OrderNote({ order, what }) {
   return <span className="ac-ordernote">Drag <span aria-hidden="true">≡</span> to reorder {what}. Learners see the new order straight away.</span>;
 }
 
-/* Leaving the course workspace while an edit is still waiting to save: a link
-   or breadcrumb saves it NOW, then continues (no prompt); Back continues and
-   the draft store saves on unmount (it always did). When the edit CAN'T be
-   saved (offline, conflict, error) — where it used to be lost silently — ask
-   before discarding. Moving between items of this course (?item=) and the
-   new → id hand-over never block. (Closing the tab is covered by beforeunload
-   in useCourseDraft.) */
-const UNSAVED = ["pending", "saving", "error", "conflict", "offline"];
+/* Leaving an editor while an edit isn't safely saved (src/academyLeaveGuard.js): EVERY way
+   out is held — a link, a breadcrumb, Back or Forward. A pending edit is saved right away
+   and the navigation then continues; a running save is waited for; an edit that CAN'T be
+   saved (offline, conflict, error) asks before discarding. The held navigation is completed
+   with blocker.proceed(), which replays it exactly: Back/Forward by their real distance, a
+   link with its query, hash and state. While held, a visible note offers "Stay here".
+   Moving between items of this course (?item=) and the new → id hand-over never block.
+   (Closing the tab is covered by beforeunload in the draft stores.) */
+const UNSAVED = UNSAVED_STATES;
 export function useWorkspaceLeaveGuard(cid, save, store, { isHere = null, what = "course" } = {}) {
-  const navigate = useNavigate();
-  const unsaved = UNSAVED.includes(save.state);
-  const pending = useRef(null);
-  const leaving = useRef(false);
-  const blocker = useBlocker(useCallback(({ nextLocation, historyAction }) => {
+  const location = useLocation();
+  const released = useRef(false);                          // deliberate exit (release())
+  const decided = useRef(false);                           // "Leave without saving" chosen
+  useEffect(() => { decided.current = false; }, [location.key]);   // still mounted after a move: guard again
+  const blocker = useBlocker(useCallback(({ nextLocation }) => {
     const p = nextLocation.pathname;
     const here = isHere ? isHere(p) : (p === `/learn/manage/course/${cid}` || p === "/learn/manage/course/new");
-    // A pending save never blocks Back (the draft store saves on unmount, and a
-    // Back can't be replayed exactly); links/breadcrumbs save first, then go.
-    // A save that CAN'T happen (offline/conflict/error) always asks.
-    const cantSave = ["error", "conflict", "offline"].includes(save.state);
-    const block = unsaved && !here && !leaving.current && (cantSave || historyAction !== "POP");
-    if (block) pending.current = { action: historyAction, to: nextLocation };
-    return block;
-  }, [unsaved, cid, save.state, isHere]));
+    return shouldHoldLeave({ saveState: save.state, here, released: released.current || decided.current });
+  }, [cid, save.state, isHere]));
+  const blockerRef = useRef(blocker); blockerRef.current = blocker;
   const [ask, setAsk] = useState(false);
-  const go = useCallback(() => {
-    const p = pending.current; pending.current = null; setAsk(false);
-    leaving.current = true;
-    if (blocker.state === "blocked") blocker.reset();
-    if (!p) { leaving.current = false; return; }
-    if (p.action === "POP") navigate(-1);
-    else navigate({ pathname: p.to.pathname, search: p.to.search }, { replace: p.action === "REPLACE" });
-  }, [blocker, navigate]);
+  const flushedFor = useRef(null);                         // one save per held navigation + pending cycle
   useEffect(() => {
-    if (blocker.state !== "blocked") return;
-    if (save.state === "pending") { store.flushNow(); return; }       // save right away…
-    if (save.state === "saving") return;                               // …wait for it…
-    if (!UNSAVED.includes(save.state)) { go(); return; }              // …saved: carry on
-    setAsk(true);                                                      // can't save: ask
-  }, [blocker.state, save.state]); // eslint-disable-line react-hooks/exhaustive-deps
-  const stay = () => { pending.current = null; setAsk(false); if (blocker.state === "blocked") blocker.reset(); };
+    if (blocker.state !== "blocked") { flushedFor.current = null; setAsk(false); return; }
+    const step = heldStep(save.state);
+    if (step === "flush") {
+      const key = blocker.location?.key || "held";
+      if (flushedFor.current !== key) {
+        flushedFor.current = key;
+        // A store's save may reject (the guide store does): its state shows the outcome.
+        Promise.resolve().then(() => store.flushNow()).catch(() => {});
+      }
+      return;
+    }
+    if (step === "wait") { flushedFor.current = null; return; }   // edits typed meanwhile flush again
+    if (step === "proceed") { blocker.proceed(); return; }        // saved: carry on, exactly as asked
+    setAsk(true);                                                  // can't save: ask
+  }, [blocker.state, blocker.location, save.state]); // eslint-disable-line react-hooks/exhaustive-deps
+  const go = useCallback(() => {
+    decided.current = true; setAsk(false);
+    if (blockerRef.current.state === "blocked") blockerRef.current.proceed();
+  }, []);
+  // ConfirmDialog calls onClose right after onConfirm: after a decision there's nothing to undo.
+  const stay = useCallback(() => {
+    if (decided.current) return;
+    setAsk(false);
+    if (blockerRef.current.state === "blocked") blockerRef.current.reset();
+  }, []);
   const why = save.state === "offline" ? "You're offline, so your latest edits are only in this tab. Stay and they'll save when you reconnect."
     : save.state === "conflict" ? `Someone else saved this ${what} while you were editing, so your latest edits weren't saved.`
     : `Your latest edits couldn't be saved${saveErrorText(save.message) ? ` (${saveErrorText(save.message)})` : ""}.`;
@@ -218,9 +227,16 @@ export function useWorkspaceLeaveGuard(cid, save, store, { isHere = null, what =
       body={`${why} If you leave now, they'll be lost.`}
       cancelLabel="Keep editing" confirmLabel="Leave without saving" onConfirm={go} onClose={stay} />
   ) : null;
+  const waiting = blocker.state === "blocked" && !ask;
+  const status = waiting ? (
+    <div className="ac-wsnote ac-note-info" role="status"><ArrowPathIcon className="hi hi-sm ac-spin" aria-hidden="true" />
+      <span>Saving your changes before leaving…</span>
+      <span className="ac-wsnoteacts"><button type="button" className="sb-btn ghost compact" onClick={stay}>Stay here</button></span>
+    </div>
+  ) : null;
   // after a deliberate exit (e.g. the record was deleted) nothing is left to save
-  const release = useCallback(() => { leaving.current = true; }, []);
-  return { leaving: blocker.state === "blocked" && !ask, dialog, release };
+  const release = useCallback(() => { released.current = true; }, []);
+  return { leaving: waiting, dialog, status, release };
 }
 
 /* ================================================================ router ==== */
@@ -568,6 +584,7 @@ function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
         onClose={() => { setConfirm(null); requestAnimationFrame(() => document.querySelector('[aria-label="More category actions"]')?.focus()); }}
         onDone={(flash) => { leaveGuard.release(); R.navigate("/learn/manage", { replace: true, state: { flash } }); }} />}
       {leaveGuard.dialog}
+      {leaveGuard.status}
     </div>
   );
 }
@@ -723,6 +740,7 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
   const [dialog, setDialog] = useState(null);             // { kind: "move"|"movesection"|"bulk"|"keepmine", ... }
   const [focusSection, setFocusSection] = useState(null);  // a just-added section: its name field takes focus
   const [publish, setPublish] = useState({ state: "idle" });
+  const [refresh, setRefresh] = useState(null);             // { state:"error"|"busy" } — post-publish refresh failed
   const outlineScroll = useRef(0);
   const autoTitles = useRef({});                          // lesson id → last auto-filled title
   const rootRef = useRef(null), barRef = useRef(null);
@@ -925,27 +943,38 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
   const doPublish = async ({ showCategory = false } = {}) => {
     if (publishing.current) return;                       // double clicks / repeated Enter
     publishing.current = true;
-    setPublish({ state: "busy" });
+    setPublish({ state: "busy" }); setRefresh(null);
     try {
-      requireOnline();
-      // uploads first (a cover still uploading isn't "missing"), then any pending edits
-      if (uploadsInFlight()) { setPublish({ state: "busy", waiting: "upload" }); await waitForUploads(); setPublish({ state: "busy" }); }
-      const rev = await store.settle({ force: true });
-      const res = await store.runPublish(() => publishCourseDraft(me, cid, rev, { showCategory }));
-      setPublish({ state: "done", first: res.firstPublish, already: !!res.already, categoryShown: !!res.categoryShown, leftovers: res.leftovers });
-      setAttempted(false);
-      await store.refreshLive();
-    } catch (e) {
+      // Phases (src/academyPublishFlow.js): a failure AFTER the confirmed publish (the
+      // refresh) is never reported as "Not published", and retrying it never republishes.
+      const out = await runPublishPhases({
+        prepare: async () => {
+          requireOnline();
+          // uploads first (a cover still uploading isn't "missing"), then any pending edits
+          if (uploadsInFlight()) { setPublish({ state: "busy", waiting: "upload" }); await waitForUploads(); setPublish({ state: "busy" }); }
+          return store.settle({ force: true });
+        },
+        publish: (rev) => store.runPublish(() => publishCourseDraft(me, cid, rev, { showCategory })),
+        onPublished: (res) => { setPublish({ state: "done", first: res.firstPublish, already: !!res.already, categoryShown: !!res.categoryShown, leftovers: res.leftovers }); setAttempted(false); },
+        refresh: () => store.refreshLive(),
+      });
+      if (out.ok) { if (out.refreshError) setRefresh({ state: "error" }); return; }
+      const e = out.error;
       if (e?.code === "conflict") store.reloadFromServer();
       const kind = e?.code === "conflict" ? "conflict" : e?.code === "blocked" ? "blocked" : e?.code === "uploading" ? "uploading"
         : isOfflineError(e) ? "network" : (e?.code === "permission-denied" || /permission/i.test(e?.message || "")) ? "permission" : "error";
       if (kind === "blocked") { setAttempted(true); setReadyOpen(true); }
       setPublish({ state: "error", kind, blockers: e?.blockers, showCategory,
         message: kind === "conflict" ? "Someone else changed this course just now. We've loaded their version. Check it, then publish again."
-          : kind === "network" ? "Couldn't connect, so nothing was published. Check your connection and try again. Trying again won't publish twice."
+          : kind === "network" ? "The connection dropped, so we couldn't confirm the publish. Check your connection and try again — trying again won't publish twice."
           : kind === "permission" ? (showCategory ? "You don't have permission to show this category, so nothing was published." : "You don't have permission to publish this course.")
           : e?.message || "Couldn't publish." });
     } finally { publishing.current = false; }
+  };
+  // After a confirmed publish, only re-read the page's published side (never publish again).
+  const retryRefresh = async () => {
+    setRefresh({ state: "busy" });
+    try { await store.refreshLive(); setRefresh(null); } catch { setRefresh({ state: "error" }); }
   };
   const openPreview = async () => {
     try { await store.settle(); R.navigate(learnPreviewPath(cid, item && item !== "details" ? item : null, { path: pathCtx })); }
@@ -1003,6 +1032,12 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
           </div>
         );
       })()}
+      {refresh && (
+        <div className="ac-wsnote ac-note-info" role="status"><ArrowPathIcon className="hi hi-sm" aria-hidden="true" />
+          <span>Published. This page couldn't load the updated status{refresh.state === "busy" ? "…" : " — check your connection, then refresh it."}</span>
+          <span className="ac-wsnoteacts"><BusyButton className="sb-btn ghost compact" busy={refresh.state === "busy"} busyLabel="Refreshing…" actionLabel="Refresh status" onClick={retryRefresh}>Refresh status</BusyButton></span>
+        </div>
+      )}
       {publish.state !== "done" && liveHidden && (
         <div className="ac-wsnote ac-note-info" role="status"><EyeSlashIcon className="hi hi-sm" aria-hidden="true" />
           <span>Published, but its category “{liveCat.label}” is hidden, so learners can't see this course.{!admin && " An admin needs to show the category."}</span>
@@ -1012,7 +1047,7 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
       {publish.state === "error" && publish.kind !== "blocked" && (
         <div className={"ac-wsnote " + (publish.kind === "conflict" ? "ac-blockers" : "ac-note-err")} role="alert">
           {publish.kind === "network" ? <ArrowPathIcon className="hi hi-sm" aria-hidden="true" /> : publish.kind === "permission" ? <NoSymbolIcon className="hi hi-sm" aria-hidden="true" /> : <ExclamationTriangleIcon className="hi hi-sm" aria-hidden="true" />}
-          <span><b>Not published.</b> {publish.message}</span>
+          <span><b>{publish.kind === "network" ? "Not confirmed." : "Not published."}</b> {publish.message}</span>
           <span className="ac-wsnoteacts">
             {(publish.kind === "network" || publish.kind === "error" || publish.kind === "uploading") && <button type="button" className="sb-btn ghost compact" onClick={() => doPublish({ showCategory: publish.showCategory })}>Try again</button>}
             <button type="button" className="sb-btn quiet compact ac-wsnotedismiss" onClick={() => setPublish({ state: "idle" })}>Dismiss</button>
@@ -1185,7 +1220,7 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
         onPublish={(showCategory) => { setDialog(null); doPublish({ showCategory }); }} onClose={() => setDialog(null)} />}
       {dialog?.kind === "showcat" && <ShowCategoryDialog me={me} catId={dialog.catId} label={dialog.label} mode="show" R={R} onClose={() => setDialog(null)} />}
       {leaveGuard.dialog}
-      {leaveGuard.leaving && <div className="sb-vh" role="status">Saving your changes before leaving…</div>}
+      {leaveGuard.status}
       {dialog?.kind === "keepmine" && <ConfirmDialog title="Replace their changes with yours?" tone="warning" danger={false} confirmLabel="Replace with my version"
         body="Someone else saved this course while you were editing. Keeping your version overwrites the changes they made since you opened it. To keep both, load their version and redo your edits instead."
         onConfirm={async () => { await store.overwriteRemote(); }} onClose={() => setDialog(null)} />}

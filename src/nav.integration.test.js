@@ -82,6 +82,9 @@ function mount(Comp, entries = ["/"]) {
 }
 const text = (id) => document.getElementById(id).textContent;
 const run = (fn) => act(() => { fn(); });
+// A held Back/Forward is replayed by the router AFTER its URL restore settles (a microtask
+// with memory history; an async popstate in browsers): flush before asserting.
+const runAsync = (fn) => act(async () => { fn(); await new Promise((r) => setTimeout(r, 0)); });
 
 beforeEach(() => { dirty = false; cap.nav = null; cap.blocker = null; window.history.replaceState(null, ""); });
 
@@ -332,7 +335,7 @@ test("direct /content/:id?edit → Cancel → Detail → Close → Workflow fall
   act(() => root.unmount());
 });
 
-test("dirty Cancel → Discard returns to Task Detail in ONE action (no second Back)", () => {
+test("dirty Cancel → Discard returns to Task Detail in ONE action (no second Back)", async () => {
   const { router, root } = mount(GuardHarness, ["/content/t1"]);
   setHistoryDepth(5);
   run(() => cap.nav.openComposeEdit("t1"));     // detail → edit (real history)
@@ -340,12 +343,12 @@ test("dirty Cancel → Discard returns to Task Detail in ONE action (no second B
   run(() => cap.nav.closeOverlay());            // Cancel = navigate(-1) → blocked
   assert.equal(cap.guard.blocked, true);
   assert.equal(router.state.location.search, "?edit=t1", "held on Edit while dirty");
-  run(() => cap.guard.discard());               // Discard → completes the SAME nav once
+  await runAsync(() => cap.guard.discard());               // Discard → completes the SAME nav once
   assert.equal(router.state.location.search, "", "returned to Task Detail immediately");
   act(() => root.unmount());
 });
 
-test("dirty hardware/browser Back → Discard completes the Back in one press", () => {
+test("dirty hardware/browser Back → Discard completes the Back in one press", async () => {
   const { router, root } = mount(GuardHarness, ["/workflow?filter=overdue"]);
   setHistoryDepth(5);
   run(() => cap.nav.openContent("t1"));         // → Task Detail
@@ -354,7 +357,7 @@ test("dirty hardware/browser Back → Discard completes the Back in one press", 
   run(() => router.navigate(-1));               // hardware/browser Back (POP) → blocked
   assert.equal(cap.guard.blocked, true);
   assert.equal(router.state.location.search, "?edit=t1", "Back held while dirty");
-  run(() => cap.guard.discard());               // Discard → the Back completes once
+  await runAsync(() => cap.guard.discard());               // Discard → the Back completes once
   assert.equal(router.state.location.pathname, "/content/t1");
   assert.equal(router.state.location.search, "", "landed on Task Detail, no second Back");
   act(() => root.unmount());
@@ -370,6 +373,43 @@ test("dirty Back → Keep editing stays in Edit", () => {
   run(() => cap.guard.keep());                  // Keep editing
   assert.equal(cap.guard.blocked, false);
   assert.equal(router.state.location.search, "?edit=t1", "still editing");
+  act(() => root.unmount());
+});
+
+test("1.7 dirty FORWARD → Discard lands on the forward entry (not one step back)", async () => {
+  const { router, root } = mount(GuardHarness, ["/workflow"]);
+  setHistoryDepth(5);
+  run(() => cap.nav.goScreen("team"));           // /workflow → /team
+  run(() => router.navigate(-1));                // back to /workflow (forward entry = /team)
+  run(() => cap.setDirty(true));
+  run(() => router.navigate(1));                 // Forward (POP +1) → blocked
+  assert.equal(cap.guard.blocked, true);
+  assert.equal(router.state.location.pathname, "/workflow");
+  await runAsync(() => cap.guard.discard());
+  assert.equal(router.state.location.pathname, "/team", "Forward completed forward");
+  act(() => root.unmount());
+});
+
+test("1.7 dirty Back TWO entries → Discard lands two entries back", async () => {
+  const { router, root } = mount(GuardHarness, ["/workflow", "/team", "/content/t1"]);
+  setHistoryDepth(5);
+  run(() => cap.setDirty(true));
+  run(() => router.navigate(-2));                // long-press history jump → blocked
+  assert.equal(cap.guard.blocked, true);
+  await runAsync(() => cap.guard.discard());
+  assert.equal(router.state.location.pathname, "/workflow", "both steps, not one");
+  act(() => root.unmount());
+});
+
+test("1.7 dirty PUSH with route state and hash → Discard keeps them", () => {
+  const { router, root } = mount(GuardHarness, ["/content/t1"]);
+  setHistoryDepth(5);
+  run(() => cap.setDirty(true));
+  run(() => router.navigate("/team?x=1#sec", { state: { flash: "hi" } }));
+  assert.equal(cap.guard.blocked, true);
+  run(() => cap.guard.discard());
+  assert.equal(router.state.location.pathname + router.state.location.search + router.state.location.hash, "/team?x=1#sec");
+  assert.deepEqual(router.state.location.state, { flash: "hi" });
   act(() => root.unmount());
 });
 

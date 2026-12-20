@@ -128,33 +128,24 @@ export function useNav() {
 
 /* Unsaved-changes guard with a PENDING-NAVIGATION model.
 
-   Every navigation away from a dirty form is blocked. When it is, we capture the
-   intent (React Router hands us the history ACTION and the target LOCATION), show
-   the caller's confirm UI, and — crucially — complete the navigation OURSELVES
-   after the form goes clean. We do NOT rely on blocker.proceed(): it cannot
-   replay a blocked POP (browser/Android Back) in this RR version, which is what
-   forced a second Back press before. Instead:
-
-     • POP (Back, and the editor's own -1 close) → re-issue navigate(-1)
-     • PUSH/REPLACE (a sidebar click, etc.)      → navigate to the captured target
-
-   The re-issue happens once the form is clean (a `discarding` render clears the
-   block), so it is never re-blocked, never double-fires, and never loops.
+   Every navigation away from a dirty form is blocked and the caller shows its confirm UI.
+   On Discard the held navigation is completed with blocker.proceed(), which replays it
+   EXACTLY: a Back/Forward by its real distance (the router records the delta of a held
+   POP and re-issues history.go(delta) after restoring the URL — @remix-run/router 1.23),
+   and a link with its query, hash, state and replace flag. A proceeding blocker is never
+   re-checked, and the `discarding` render keeps the form clean meanwhile, so it never
+   re-blocks, double-fires or loops.
 
    Returns { blocked, discard, keep } — the caller renders its own dialog. */
 export function useDirtyNavGuard(isDirty) {
-  const navigate = useNavigate();
   const [discarding, setDiscarding] = useState(false);
   const effectiveDirty = isDirty && !discarding;
-  const pending = useRef(null);
 
   const blocker = useBlocker(
-    useCallback(({ currentLocation, nextLocation, historyAction }) => {
-      const block = effectiveDirty &&
-        (currentLocation.pathname !== nextLocation.pathname || currentLocation.search !== nextLocation.search);
-      if (block) pending.current = { action: historyAction, to: nextLocation };
-      return block;
-    }, [effectiveDirty])
+    useCallback(({ currentLocation, nextLocation }) =>
+      effectiveDirty &&
+        (currentLocation.pathname !== nextLocation.pathname || currentLocation.search !== nextLocation.search),
+    [effectiveDirty])
   );
 
   // Refresh / tab-close protection while dirty.
@@ -165,23 +156,18 @@ export function useDirtyNavGuard(isDirty) {
     return () => window.removeEventListener("beforeunload", h);
   }, [effectiveDirty]);
 
-  // After Discard, the clean render lands here: release the block and complete
-  // the captured navigation exactly once.
+  // After Discard, the clean render lands here: complete the held navigation exactly once,
+  // exactly as it was requested.
   useEffect(() => {
     if (!discarding) return;
-    const p = pending.current;
-    pending.current = null;
-    if (blocker.state === "blocked") blocker.reset();
-    if (!p) return;
-    if (p.action === "POP") navigate(-1);
-    else navigate({ pathname: p.to.pathname, search: p.to.search }, { replace: p.action === "REPLACE" });
+    if (blocker.state === "blocked") blocker.proceed();
     // No setDiscarding(false): the navigation unmounts the guarded form.
   }, [discarding, blocker.state]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return {
     blocked: blocker.state === "blocked",
     discard: () => setDiscarding(true),
-    keep: () => { pending.current = null; blocker.reset(); },
+    keep: () => { if (blocker.state === "blocked") blocker.reset(); },
   };
 }
 
