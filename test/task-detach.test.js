@@ -192,3 +192,21 @@ test("an assignment change made while the detach chunk is in flight is kept (the
   assert.deepEqual(t2.assigneeUids.sort(), ["newcrew", "other"]);
   assert.equal((await get("w0001")).owner, "Pending");
 });
+
+test("removing one of two people with the same name never detaches the other's work", async () => {
+  // the person being removed ("gone") and a teammate with the same display name ("twin")
+  await tasksCol().doc("mine").set({ owner: GONE, ownerUid: "gone", status: "In Progress", support: [], assigneeUids: ["gone"] });
+  await tasksCol().doc("theirs").set({ owner: GONE, ownerUid: "twin", status: "In Progress", support: [], assigneeUids: ["twin"] });
+  await tasksCol().doc("theirCrew").set({ owner: "Al", ownerUid: "al", status: "Planned", support: [{ name: GONE, uid: "twin", role: "edit" }], assigneeUids: ["al", "twin"] });
+  await tasksCol().doc("legacy").set({ owner: GONE, status: "Planned", support: [] });     // no uid identity: name fallback
+  const opRef = await newOp("op-twin");
+
+  await detachTasks({ db, opRef, userName: GONE, mode: "unassign", resolvedTargetName: null, removedUid: "gone" });
+
+  const mine = await get("mine");
+  assert.equal(mine.owner, "Pending"); assert.equal(mine.ownerUid, ""); assert.deepEqual(mine.assigneeUids, []);
+  const theirs = await get("theirs");
+  assert.equal(theirs.owner, GONE); assert.equal(theirs.ownerUid, "twin"); assert.deepEqual(theirs.assigneeUids, ["twin"]);
+  assert.deepEqual((await get("theirCrew")).support, [{ name: GONE, uid: "twin", role: "edit" }]);
+  assert.equal((await get("legacy")).owner, "Pending");
+});

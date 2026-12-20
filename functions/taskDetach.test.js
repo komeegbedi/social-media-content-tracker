@@ -91,3 +91,21 @@ test("4.4: validatePolicy refuses a QA reviewer (Admin+QA too) or an unavailable
   assert.deepEqual(validatePolicy({ mode: "reassign", reassignToUid: "admin" }, people, "gone"), { ok: true, resolvedTargetName: "Ada" }, "Admin without QA has production authority");
   assert.deepEqual(validatePolicy({ mode: "reassign", reassignToUid: "member" }, people, "gone"), { ok: true, resolvedTargetName: "Mel" });
 });
+
+/* ---- uid identity wins: a task with uid identity is matched by uid only, so a
+   namesake's work is never detached (mirrors RemoveUserModal's `owned`) ---- */
+test("detachPatch: a namesake's uid-identity task is untouched (owner and crew)", () => {
+  const owned = { owner: "Sam Lee", ownerUid: "sam2", support: [], assigneeUids: ["sam2"] };
+  assert.equal(detachPatch(owned, "Sam Lee", "unassign", null, "sam1", null), null);
+  const crew = { owner: "Al", ownerUid: "al", support: [{ name: "Sam Lee", uid: "sam2", role: "edit" }], assigneeUids: ["al", "sam2"] };
+  assert.equal(detachPatch(crew, "Sam Lee", "unassign", null, "sam1", null), null);
+});
+test("detachPatch: on a uid-identity task an unresolved name-only entry isn't matched by name", () => {
+  const t = { owner: "Sam Lee", ownerUid: "", support: [{ name: "Sam Lee", role: "edit" }], assigneeUids: [] };
+  assert.equal(detachPatch(t, "Sam Lee", "unassign", null, "sam1", null), null);
+});
+test("detachPatch: legacy tasks (no assigneeUids) still match by name; uid entries by uid", () => {
+  assert.equal(detachPatch({ owner: "Sam Lee", support: [] }, "Sam Lee", "unassign", null, "sam1", null).owner, "Pending");
+  const mixed = { owner: "Al", support: [{ name: "Sam Lee", role: "edit" }, { name: "Sam Lee", uid: "sam2", role: "shoot" }] };
+  assert.deepEqual(detachPatch(mixed, "Sam Lee", "unassign", null, "sam1", null).support, [{ name: "Sam Lee", uid: "sam2", role: "shoot" }]);
+});
