@@ -142,16 +142,32 @@ const MAX_EMAIL_ATTEMPTS = 5;
 // retryable status before the cap, or a terminal permanent-failure at it.
 async function retryOrGiveUp(ref, quota, period, attemptCount, transientStatus, code, msg, notificationId) {
   if (attemptCount >= MAX_EMAIL_ATTEMPTS) {
-    await quota.settleReservation(ref, "release", period, {
+    const r = await quota.settleReservation(ref, "release", period, {
       status: "failed", errorCode: "exhausted", errorMessage: String(msg || "").slice(0, 300),
       failedAt: FieldValue.serverTimestamp(),
     });
+    if (r && r.terminal) return terminalResult(r.status);   // another attempt already finished it
     logger.error("email gave up after retries", { notificationId, attempts: attemptCount });
     return { status: "failed", permanent: true };
   }
-  await ref.update({ status: transientStatus, errorCode: code, errorMessage: String(msg || "").slice(0, 300) });
+  // Only an UNSETTLED record takes the transient status: an overlapping attempt (this
+  // one's lease expired mid-send) may already have settled it — that outcome stands.
+  const done = await getFirestore().runTransaction(async (tx) => {
+    const s = await tx.get(ref);
+    const d = s.exists ? s.data() : null;
+    if (d && (d.settled || d.status === "sent")) return d.status;
+    tx.update(ref, { status: transientStatus, errorCode: code, errorMessage: String(msg || "").slice(0, 300) });
+    return null;
+  });
+  if (done) return terminalResult(done);
   logger.warn("email transient — will retry", { notificationId, attempt: attemptCount, transientStatus });
   return { status: transientStatus };
+}
+// The result for a delivery another attempt already settled (as claimDelivery reports it).
+function terminalResult(status) {
+  if (status === "sent") return { status: "already-sent" };
+  if (String(status).startsWith("suppressed")) return { status: "suppressed", reason: status };
+  return { status: "failed", permanent: true };
 }
 
 function getKey() {
@@ -242,10 +258,11 @@ async function _deliver({ notificationId, to, type, priority, subject, html, tex
     if (c.kind === "quota") {
       // Release the reservation (no email went out) and record a TERMINAL
       // suppressed_quota_limit status — this is quota exhaustion, not a generic failure.
-      await quota.settleReservation(ref, "release", period, {
+      const r = await quota.settleReservation(ref, "release", period, {
         status: "suppressed_quota_limit", failedAt: FieldValue.serverTimestamp(),
         errorCode: String(error.name || "quota_exceeded"), errorMessage: String(error.message || "").slice(0, 300),
       });
+      if (r && r.terminal) return terminalResult(r.status);  // an overlapping attempt already settled it
       // Operational alert only (deduped per UTC period — an application notification bucket,
       // NOT a provider reset window, and it never influences reserve() or delivery eligibility).
       if (c.scope === "daily") {
@@ -259,10 +276,11 @@ async function _deliver({ notificationId, to, type, priority, subject, html, tex
       return { status: "suppressed", reason: `${c.scope}_quota_exceeded` };
     }
     if (c.kind === "permanent") {
-      await quota.settleReservation(ref, "failed", period, {
+      const r = await quota.settleReservation(ref, "failed", period, {
         status: "failed", failedAt: FieldValue.serverTimestamp(),
         errorCode: String(error.statusCode || ""), errorMessage: String(error.message || "").slice(0, 300),
       });
+      if (r && r.terminal) return terminalResult(r.status);  // an overlapping attempt already settled it
       logger.error("email send failed (permanent)", { notificationId, code: error.statusCode });
       return { status: "failed", permanent: true };
     }
@@ -273,6 +291,9 @@ async function _deliver({ notificationId, to, type, priority, subject, html, tex
     status: "sent", providerMessageId: (data && data.id) || "", sentAt: FieldValue.serverTimestamp(),
     errorCode: "", errorMessage: "",
   });
+  // A success after the record was settled elsewhere (e.g. given up on) leaves that
+  // record as it is; the send itself happened, so the caller still sees "sent".
+  if (settle && settle.terminal && settle.status !== "sent") logger.warn("email sent after its delivery record was settled", { delivery: hashId(notificationId), recordStatus: settle.status });
   // Sanitized settlement stage — pairs with the "email send stage" log via the delivery
   // hash so a stuck panel can be traced to record-failure vs settle-failure.
   logger.info("email settle stage", {
@@ -504,4 +525,6 @@ async function sendTest(rawTo) {
   return testOutcome(res);
 }
 
-module.exports = { resendApiKey, SENDER, sendNotificationEmail, sendDigestEmail, sendTest, validEmail, normalizeEmail, classifyResend, resendPostSend, classifyProviderError, parseIntHeader, quotaUnits, pickDiagnosticHeaders, testOutcome };
+module.exports = { resendApiKey, SENDER, sendNotificationEmail, sendDigestEmail, sendTest, validEmail, normalizeEmail, classifyResend, resendPostSend, classifyProviderError, parseIntHeader, quotaUnits, pickDiagnosticHeaders, testOutcome,
+  retryOrGiveUp, // exported for emulator tests (a late transient outcome never rewrites a settled delivery)
+};
