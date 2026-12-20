@@ -186,7 +186,7 @@ outcome) is an **administrative override**, available only through the
 
 - Tasks are never hard-deleted by a client. Trash is an admin-only marker change (`deletedAt`, `deletedBy`, `deletedByName`); restore clears all markers together; comment writes are frozen while trashed. Approved members can still read trashed tasks.
 - No job purges trashed tasks. Backend code skips them: reminders, task and comment triggers, `bulkAssign`, `adminOverrideStatus`.
-- `cleanupRetention` (daily) removes old reminder instances, read notifications, email delivery records, stale FCM tokens and daily usage docs. The windows are in that file.
+- `cleanupRetention` (daily) removes old reminder instances, read notifications, email delivery records, stale FCM tokens and daily usage docs. The windows are in that file. Each delete requires the document to be unchanged since it was read (`lastUpdateTime` precondition), pages use a cursor, and the legacy failed-reminder rule (by `fireAt`) applies only to reminders without `processedAt`.
 
 ### 4.5 Academy
 
