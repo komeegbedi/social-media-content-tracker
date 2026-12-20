@@ -211,8 +211,10 @@ async function runDispatch() {
     } catch (e) {
       failed++;
       const msg = String((e && e.message) || e).slice(0, 300);
+      // A terminal failure gets processedAt like every other terminal state, so
+      // retention (cleanupRetention, by processedAt) removes it in time.
       await snap.ref.update(inst.attempts >= MAX_ATTEMPTS
-        ? { status: "failed", lastError: msg }
+        ? { status: "failed", lastError: msg, processedAt: FieldValue.serverTimestamp() }
         : { status: "pending", leaseUntil: null, claimedBy: null, lastError: msg });
     }
   }

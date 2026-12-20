@@ -3,8 +3,9 @@
 
    The Resend plan allows 3,000 emails/month. We cap OURSELVES lower
    (2,800) so manual tests, dashboard sends, retries and usage drift
-   can't push the account over. A daily safety limit (250) stops a bug
-   from burning the month in a day.
+   can't push the account over. A daily safety limit (90 by default,
+   RESEND_DAILY_SAFETY_LIMIT, never above the plan's daily limit) stops a
+   bug from burning the month in a day.
 
    Usage is tracked in server-only Firestore docs and mutated inside
    transactions, so many concurrent function instances can't oversend:
@@ -203,22 +204,30 @@ async function reserve({ type, priority, period, deliveryRef }) {
 
 /* Settle a delivery's SINGLE reservation EXACTLY ONCE, atomically with the
    delivery-doc flag flip, so a reservation can never leak or be double-released.
-   kind: "sent" | "failed" | "release". `extra` patches the delivery doc. A no-op
-   (but still records `extra`) when the delivery was never reserved or is already
-   settled — this is what makes double-release impossible. */
+   kind: "sent" | "failed" | "release". `extra` patches the delivery doc.
+   • The reservation is settled against the UTC month/day it was RESERVED in (stored
+     on the delivery as usagePeriod/usageDay), not the caller's current period — a
+     retry or a slow send that crosses midnight UTC (or a month end) adjusts the same
+     counters it reserved from. `period` is only a fallback for records without them.
+   • A settled (or sent) delivery is TERMINAL: a late outcome from an overlapping or
+     stale attempt is a no-op and never rewrites its status — this is also what makes
+     double-release impossible. Returns { settled, terminal?, status? }.
+   • A delivery that was never reserved (and isn't settled) just records `extra`. */
 async function settleReservation(deliveryRef, kind, period, extra = {}) {
-  const mRef = monthRef(period.month), dRef = dayRef(period.day);
   return db.runTransaction(async (tx) => {
     const dvSnap = await tx.get(deliveryRef);
     if (!dvSnap.exists) return { settled: false };
     const dv = dvSnap.data();
-    if (!dv.reserved || dv.settled) {
+    if (dv.settled || dv.status === "sent") return { settled: false, terminal: true, status: dv.status };
+    if (!dv.reserved) {
       if (Object.keys(extra).length) tx.update(deliveryRef, extra);
       return { settled: false };
     }
+    const own = dv.usagePeriod && dv.usageDay ? { month: dv.usagePeriod, day: dv.usageDay } : period;
+    const mRef = monthRef(own.month), dRef = dayRef(own.day);
     const [mS, dS] = await Promise.all([tx.get(mRef), tx.get(dRef)]);
-    const m = mS.exists ? mS.data() : monthDefaults(period.month);
-    const day = dS.exists ? dS.data() : dayDefaults(period.day);
+    const m = mS.exists ? mS.data() : monthDefaults(own.month);
+    const day = dS.exists ? dS.data() : dayDefaults(own.day);
     const adj = kind === "sent" ? { rM: -1, sM: +1, rD: -1, sD: +1 }
       : kind === "failed" ? { rM: -1, fM: +1, rD: -1 }
         : { rM: -1, rD: -1 }; // release
@@ -232,7 +241,10 @@ async function settleReservation(deliveryRef, kind, period, extra = {}) {
     // panel doc (merge → preserves the sanitized provider fields). Concurrent settlements
     // serialize on the monthly doc, so appInitiatedThisMonth advances monotonically. No
     // recipient/delivery data is written. Failed/released sends never increment sentCount.
-    if (kind === "sent") {
+    // (Only for a reservation from the CURRENT UTC day — so also the current month: a
+    // late settlement into an earlier period must not publish that period's counts as
+    // "this month / this day".)
+    if (kind === "sent" && own.day === dayKey()) {
       // Internal telemetry: monthly is UTC-CALENDAR-MONTH scoped (NOT the Resend provider
       // period) → telemetry only, not a provider safety cap. Daily is the real enforced guard.
       const appInitiatedThisMonth = (m.sentCount || 0) + 1;
