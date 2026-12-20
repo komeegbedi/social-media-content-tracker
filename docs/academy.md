@@ -9,8 +9,8 @@
 > list, instructors, or landscape category cards, the v4 section below wins.
 
 A learning section inside the IFC Creatives Board. Members take short courses in
-Photography, Videography, Graphic Design and Social Media; admins and course
-instructors build them. Navigation label: **Learn** (`/learn`).
+Photography, Videography, Graphic Design and Social Media; Academy editors
+(admins, and members an admin flags `academyEditor: true`) build them. Navigation label: **Learn** (`/learn`).
 
 This document is the reference for the data model, the security model, video
 providers and their tracking limitations, image handling, completion rules and
@@ -150,7 +150,7 @@ Code: `src/nav.js` (routes), `src/Academy.jsx` (learner UI), `src/AcademyManage.
 | Role | Who | Can |
 | --- | --- | --- |
 | Learner | any approved member (`status: approved`, or admin) | view published courses, keep progress, take quizzes, comment |
-| Course editor | admin, or the course's `instructorUid` | create (admin only) / edit / preview / publish / unpublish / archive the course, manage lessons, quizzes, images, moderate + pin comments |
+| Academy editor | an approved admin, or an approved member with `academyEditor: true` (`isAcademyEditor` in `firestore.rules`). A global role: `instructorUid` grants nothing | create / edit / preview / publish / unpublish / archive courses, manage lessons, quizzes, images, resources, paths and topics, moderate + pin comments. Category records are admin-only |
 | Leader | admin, or `lead: true` | view every learner's progress + attempt counts for a course |
 
 Drafts and archived courses are invisible to learners — enforced in the UI

@@ -6,11 +6,15 @@
    completed phase, and every phase is IDEMPOTENT, so a crash after any phase
    resumes safely by re-running the current phase.
 
-     validating → disabled → tokens_cleared → [tasks_detached (4B)] → audited → done
+     validating → disabled → tokens_cleared → tasks_detached → audited → done
+     (validating: tombstone the profile, then disable Auth; tokens_cleared: FCM
+      tokens deleted; tasks_detached: active tasks reassigned or released,
+      Posted history kept; audited: immutable audit event written)
 
-   Removal is REVERSIBLE: the Firebase Auth account is disabled (never deleted)
-   and the profile becomes a tombstone that keeps name + uid for historical
-   attribution while stripping every access/operational field.
+   Nothing is permanently deleted: the Firebase Auth account is disabled (never
+   deleted) and the profile becomes a tombstone that keeps name + uid for
+   historical attribution while stripping access and operational fields. There is
+   NO restore feature — re-onboarding is manual (audit: restorationAvailable: false).
    =================================================================== */
 const { FieldValue } = require("./lib");
 const { detachTasks, reassignTargetIssue } = require("./taskDetach");

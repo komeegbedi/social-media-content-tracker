@@ -2163,7 +2163,7 @@ export function tokenSegments(text, spans = []) {
 // collapse to one. New subcollection comments (server timestamp) never collide with
 // a legacy one.
 export function commentKey(c) {
-  return `${c.who ?? ""} ${c.txt ?? ""} ${tmMillis(c.tm)}`;
+  return `${c.who ?? ""}\u0000${c.txt ?? ""}\u0000${tmMillis(c.tm)}`;
 }
 
 // Union of embedded + subcollection comments, deduped by identity (the canonical

@@ -6,7 +6,12 @@
    notifications, records the outcome, and retries transient failures. Once a
    day at the configured local hour it also emits a leadership follow-up digest.
 
-   Push + email delivery are added in Slices 4–5; this slice delivers in-app. */
+   Channels come from each reminder instance (`channels`). In-app and push go
+   out per reminder through notifyUsers (push only where the person hasn't
+   switched it off). Email is never sent per reminder: an instance that includes
+   email adds a line to each eligible recipient's daily digest (reminderDigest.js),
+   sent once per person per day, which re-checks eligibility and preferences at
+   send time. */
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { logger } = require("firebase-functions/v2");
 const {

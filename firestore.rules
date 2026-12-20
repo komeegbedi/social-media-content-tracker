@@ -553,8 +553,10 @@ service cloud.firestore {
     //                                     `earned` (server-only, via submitQuizAttempt)
     //   quizAttempts/{uid}/attempts/{id}  server-written attempts; learner reads own
     //
-    // Roles: editor = admin OR the course's instructorUid; leader = admin OR
-    // lead == true (may read any learner's progress/attempts). Drafts are
+    // Roles: editor = a GLOBAL Academy editor — an approved admin, or an approved
+    // member with academyEditor == true (isAcademyEditor; instructorUid grants
+    // nothing); leader = admin OR lead == true (may read any learner's
+    // progress/attempts). Drafts are
     // invisible to everyone but editors — the status gate is applied on every
     // read of a course and its subcollections.
     // =====================================================================
