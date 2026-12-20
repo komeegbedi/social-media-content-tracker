@@ -72,7 +72,7 @@ import { AnchoredMenu, MenuButton } from "./academyMenu.jsx";
 import { useOnline, requireOnline } from "./useOnline.js";
 import {
   useCourseDraft, SaveStatus, RichTextField, LinkList, QuizEditor, AddContentMenu, ContentChoices, SmallDialog, MoveDialog,
-  PublishCheckCtx, usePublishErr, useUnresolvedInput, saveErrorText,
+  PublishCheckCtx, usePublishErr, useUnresolvedInput, saveErrorText, revealField,
 } from "./academyWorkspaceParts.jsx";
 
 /* ---------------------------------------------------------------- shared ---- */
@@ -372,7 +372,7 @@ function WorkspaceHome({ me, R }) {
 }
 
 /* ====================================================== category workspace === */
-function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
+export function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
   const [routeId] = useState(routeIdProp);               // "new" stays "new" for this screen's life
   const admin = isAcademyAdmin(me);
   const tax = useTaxonomy();
@@ -418,7 +418,7 @@ function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
       const cid = await ensure();
       await updateCategory(me, cid, { name: cur.name.trim() || "Untitled category", description: cur.description, short: cur.short.trim() });
       setSave({ state: "saved" });
-    } catch (e) { setSave({ state: "error", message: e?.message || "Couldn't save." }); }
+    } catch (e) { setSave({ state: "error", message: saveErrorText(e?.message) }); }   // in words, never a raw server error
   }, [ensure, me]);
   // The timer runs the LATEST persist (never one captured before the category existed).
   const set = (patch) => { setF((x) => ({ ...x, ...patch })); setSave({ state: "pending" }); clearTimeout(timer.current); timer.current = setTimeout(() => { timer.current = 0; persistRef.current(); }, 700); };
@@ -462,11 +462,11 @@ function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
   };
   const addGuide = async () => {
     try { const cid = id || await ensure(); R.navigate(learnManagePath({ view: "guide", id: "new", category: cid })); }
-    catch (e) { setSave({ state: "error", message: e?.message || "Couldn't create the category." }); }
+    catch (e) { setSave({ state: "error", message: saveErrorText(e?.message) }); }
   };
   const addCourse = async () => {
     try { const cid = id || await ensure(); R.navigate(learnManagePath({ view: "course", category: cid })); }
-    catch (e) { setSave({ state: "error", message: e?.message || "Couldn't create the category." }); }
+    catch (e) { setSave({ state: "error", message: saveErrorText(e?.message) }); }
   };
 
   if (routeId !== "new" && tax.loaded && !rec && !cat) return <div className="sb-page"><Crumbs R={R} items={[{ label: "Academy", to: "/learn/manage" }, { label: "Not found" }]} /><div className="sb-empty"><p>This category doesn't exist any more. It may have been deleted.</p><AppLink className="sb-btn compact" to="/learn/manage" navigate={R.navigate}>Go to Academy management</AppLink></div></div>;
@@ -791,6 +791,7 @@ export function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focu
     const go = () => {
       const el = focusReq.sel.map((q) => document.querySelector(q)).find(Boolean);
       if (el) {
+        revealField(el);   // a collapsed "Additional details" section opens first
         // centre the CONTROL (a hidden file input → its picker), then keep it clear of
         // a fixed bottom bar (the mobile tab bar); the sticky header is handled by scroll-padding
         // Scroll ONLY the app's content pane (scrollIntoView would also scroll the

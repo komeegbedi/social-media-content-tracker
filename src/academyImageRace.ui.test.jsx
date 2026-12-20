@@ -151,3 +151,30 @@ describe("withdrawal is bound to the request a component waited on", () => {
     two.unmount();
   });
 });
+
+describe("an image still on screen when the account changes", () => {
+  test("a download in progress during the change is asked for again under the new session", async () => {
+    const { container } = render(<StoredImage imageRef={{ path: A }} eager />);
+    await waitFor(() => expect(callFor(A)).toBeTruthy());
+    act(() => { clearAcademySession(); });                          // account switch while downloading
+    await act(async () => { callFor(A).resolve(); });                // the old session's download finishes: discarded
+    await waitFor(() => expect(callFor(A, 1)).toBeTruthy());         // asked for again
+    await act(async () => { callFor(A, 1).resolve(); });
+    await waitFor(() => expect(imgOf(container).dataset.img).toBe("loaded"));
+    expect(imgOf(container).getAttribute("src")).toBe(cachedImageUrl(A));
+  });
+
+  test("a queued download cancelled by the change is asked for again (it never stays loading)", async () => {
+    const paths = [1, 2, 3, 4].map((i) => `academy/lessonThumbs/c/busy${i}.jpg`);
+    render(<>{paths.map((p) => <StoredImage key={p} imageRef={{ path: p }} eager />)}</>);   // fill the 4 download slots
+    await waitFor(() => expect(st.calls.length).toBe(4));
+    const { container } = render(<StoredImage imageRef={{ path: A }} eager />);           // queued behind them
+    await flush();
+    expect(callFor(A)).toBeUndefined();
+    act(() => { clearAcademySession(); });
+    for (const p of paths) await act(async () => { callFor(p).resolve(); });             // slots free up
+    await waitFor(() => expect(callFor(A)).toBeTruthy());
+    await act(async () => { callFor(A).resolve(); });
+    await waitFor(() => expect(imgOf(container).dataset.img).toBe("loaded"));
+  });
+});
