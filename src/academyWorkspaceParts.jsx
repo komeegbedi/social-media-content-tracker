@@ -20,8 +20,15 @@ import { newId, DEFAULT_PASS_MARK } from "./academyProgress.js";
 import { isMeaningfulCourse, planDraftLessonWrites, refreshHead } from "./academyDrafts.js";
 import { isOnline, isOfflineError } from "./useOnline.js";
 import { normalizeLinkInput, isValidResourceUrl, newLink, applyLinkMeta, sourceLabel } from "./academyLinks.js";
-import { loadCourseWorkspace, saveCourseDraft, cleanupDraftImages, fetchLinkMetadata, useDraftHead } from "./academyData.js";
+import { loadCourseWorkspace, saveCourseDraft, cleanupDraftImages, reportImageCleanupFailure, fetchLinkMetadata, useDraftHead } from "./academyData.js";
 import { textUsage } from "./academyTextLimit.js";
+
+/* A "fix this" target inside a collapsed <details> (e.g. the trailer under "Additional
+   details") can't be seen or focused: open every enclosing <details> first. */
+export function revealField(el) {
+  for (let d = el && el.closest ? el.closest("details") : null; d; d = d.parentElement ? d.parentElement.closest("details") : null) d.open = true;
+  return el;
+}
 
 /* =====================================================================
    Course draft store
@@ -118,7 +125,16 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
     setSave({ state: stillDirty ? "pending" : "saved", message: "" });
     // A failing first-save callback must not turn a SUCCESSFUL save into a reported failure.
     if (wasNew && onFirst.current) { try { onFirst.current(); } catch { /* the save itself succeeded */ } }
-    if (images.current.size) { const cands = [...images.current]; images.current.clear(); cleanupDraftImages(cid, cands, () => m.current).catch(() => {}); }
+    if (images.current.size) {
+      const cands = [...images.current]; images.current.clear();
+      // Nothing is lost track of: a check that couldn't run (offline) or a delete that failed
+      // is tried again after the next save (references are checked again then); a failed
+      // delete is also recorded for an admin.
+      const retry = (paths) => paths.forEach((p) => images.current.add(p));
+      cleanupDraftImages(cid, cands, () => m.current).then(
+        (failed) => { if (failed.length) { retry(failed); reportImageCleanupFailure(failed, `course ${cid}`); } },
+        () => retry(cands));
+    }
     if (remoteRev.current > rev) setSave({ state: "conflict", message: CONFLICT_MESSAGE });
     if (again.current || stillDirty) { again.current = false; timer.current = setTimeout(() => flush(), 150); }
     return rev;

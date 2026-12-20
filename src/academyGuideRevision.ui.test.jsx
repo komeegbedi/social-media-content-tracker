@@ -17,9 +17,10 @@ vi.mock("./academyData.js", () => ({
   loadGuideWorkspace: (...a) => loadGuideWorkspace(...a),
   saveGuideDraft: (...a) => saveGuideDraft(...a), publishGuideDraft: (...a) => publishGuideDraft(...a),
   discardGuideDraft: vi.fn(), setGuideStatus: vi.fn(),
-  deleteGuideHard: vi.fn(), newGuideId: () => "gnew", imagesReferencedElsewhere: vi.fn(async () => new Set()),
-  deleteImage: vi.fn(), pathsUsingGuide: vi.fn(async () => []),
+  deleteGuideHard: vi.fn(), newGuideId: () => "gnew", imagesReferencedElsewhere: (...a) => imgs.refs(...a),
+  deleteImage: (...a) => imgs.del(...a), reportImageCleanupFailure: (...a) => imgs.report(...a), pathsUsingGuide: vi.fn(async () => []),
 }));
+const imgs = vi.hoisted(() => ({ refs: null, del: null, report: null }));
 vi.mock("./AcademyWorkspace.jsx", () => ({
   Crumbs: () => null, Flash: () => null, Readiness: () => null,
   useWorkspaceLeaveGuard: () => ({ leaving: false, dialog: null, status: null, release: () => {} }),
@@ -47,6 +48,7 @@ const serverSave = async (_me, _gid, guide, baseRev) => {
 };
 
 beforeEach(() => {
+  imgs.refs = vi.fn(async () => new Set()); imgs.del = vi.fn(async () => {}); imgs.report = vi.fn();
   server = { rev: 1, publishedRev: 1, guide: { ...GUIDE } };
   loadGuideWorkspace.mockReset(); loadGuideWorkspace.mockResolvedValue(ws());
   saveGuideDraft.mockReset(); saveGuideDraft.mockImplementation(serverSave);
@@ -120,5 +122,42 @@ describe("publishing into a conflict (rendered workspace)", () => {
     fireEvent.click(screen.getByRole("button", { name: /Publish changes/ }));
     await waitFor(() => expect(screen.getByDisplayValue("Their title")).toBeInTheDocument());
     expect(screen.getByText(/We've loaded their version/)).toBeInTheDocument();
+  });
+});
+
+describe("replaced resource images after a save", () => {
+  const OLD = "academy/guideThumbs/g1/old.jpg";
+  const mountStore = async () => { const a = React.createRef(); render(<Harness ref={a} />); await screen.findByTestId("state"); return a; };
+  const saveEdit = async (a, title) => { act(() => { a.current.update({ title }); }); await act(async () => { await a.current.flushNow(); }); };
+
+  test("offline during the reference check: tried again after the next save, nothing deleted meanwhile", async () => {
+    imgs.refs = vi.fn().mockRejectedValueOnce(Object.assign(new Error("offline"), { code: "unavailable" })).mockResolvedValue(new Set());
+    const a = await mountStore();
+    act(() => { a.current.imageReplaced(OLD); });
+    await saveEdit(a, "T2");
+    await waitFor(() => expect(imgs.refs).toHaveBeenCalledTimes(1));
+    expect(imgs.del).not.toHaveBeenCalled();
+    await saveEdit(a, "T3");
+    await waitFor(() => expect(imgs.del).toHaveBeenCalledWith(OLD));
+  });
+
+  test("a delete that fails is recorded for an admin and tried again after the next save", async () => {
+    imgs.del = vi.fn().mockRejectedValueOnce(Object.assign(new Error("unavailable"), { code: "storage/retry-limit-exceeded" })).mockResolvedValue();
+    const a = await mountStore();
+    act(() => { a.current.imageReplaced(OLD); });
+    await saveEdit(a, "T2");
+    await waitFor(() => expect(imgs.report).toHaveBeenCalledWith([OLD], "guide g1"));
+    await saveEdit(a, "T3");
+    await waitFor(() => expect(imgs.del).toHaveBeenCalledTimes(2));
+  });
+
+  test("an image still referenced elsewhere is never deleted", async () => {
+    imgs.refs = vi.fn(async () => new Set([OLD]));
+    const a = await mountStore();
+    act(() => { a.current.imageReplaced(OLD); });
+    await saveEdit(a, "T2");
+    await waitFor(() => expect(imgs.refs).toHaveBeenCalledTimes(1));
+    expect(imgs.del).not.toHaveBeenCalled();
+    expect(imgs.report).not.toHaveBeenCalled();
   });
 });

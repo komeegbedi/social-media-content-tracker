@@ -16,7 +16,7 @@ import { MenuButton } from "./academyMenu.jsx";
 import { AppLink } from "./academyShared.jsx";
 import { VideoPreview } from "./academyVideoPreview.jsx";
 import { Field, CategorySelect, TopicsField, ThumbnailChoice, RequiredTag } from "./AcademyManage.jsx";
-import { RichTextField, LinkList, SaveStatus, PublishCheckCtx } from "./academyWorkspaceParts.jsx";
+import { RichTextField, LinkList, SaveStatus, PublishCheckCtx, revealField } from "./academyWorkspaceParts.jsx";
 import { Crumbs, Flash, Readiness, useWorkspaceLeaveGuard, useTaxonomy } from "./AcademyWorkspace.jsx";
 import { learnManagePath, learnGuidePath, learnCategoryPath, learnPreviewGuidePath } from "./nav.js";
 import { parseVideoLink, videoFromRecord, videoInputState, UNRESOLVED_VIDEO_MESSAGE } from "./academyVideo.js";
@@ -28,7 +28,7 @@ import { useOnline, requireOnline, isOfflineError } from "./useOnline.js";
 import { useUploadsInFlight, uploadsInFlight, waitForUploads } from "./academyUploads.js";
 import {
   loadGuideWorkspace, saveGuideDraft, publishGuideDraft, discardGuideDraft, setGuideStatus, deleteGuideHard, newGuideId,
-  imagesReferencedElsewhere, deleteImage, pathsUsingGuide,
+  imagesReferencedElsewhere, deleteImage, reportImageCleanupFailure, pathsUsingGuide,
 } from "./academyData.js";
 
 /* The draft store: autosave (700 ms) pinned to the loaded revision, honest
@@ -60,7 +60,14 @@ export function useGuideDraft(gid, me, { blank, onFirstSave }) {
     const cands = [...replaced.current].filter((p) => p.startsWith(`academy/guideThumbs/${gid}/`) && p !== m.current?.guide?.thumb?.path && p !== m.current?.live?.thumb?.path);
     replaced.current.clear();
     if (!cands.length) return;
-    try { const keep = await imagesReferencedElsewhere(cands, null); for (const p of cands) if (!keep.has(p)) await deleteImage(p).catch(() => {}); } catch { /* left for later */ }
+    // Nothing is lost track of: a check that couldn't run (offline) or a delete that failed is
+    // tried again after the next save (references are checked again then); a failed delete is
+    // also recorded for an admin.
+    let keep;
+    try { keep = await imagesReferencedElsewhere(cands, null); } catch { cands.forEach((p) => replaced.current.add(p)); return; }
+    const failed = [];
+    for (const p of cands) if (!keep.has(p)) await deleteImage(p).catch((e) => { if (e?.code !== "storage/object-not-found") failed.push(p); });
+    if (failed.length) { failed.forEach((p) => replaced.current.add(p)); reportImageCleanupFailure(failed, `guide ${gid}`); }
   };
   const flushNow = useCallback(async () => {
     clearTimeout(timer.current); timer.current = 0;
@@ -228,7 +235,7 @@ export function GuideWorkspace({ me, id: routeId, categoryParam = "", pathCtx = 
   const onFix = (i) => {
     const sel = FIX_TARGET[i.field] || [];
     setTouched((t) => new Set([...t, ...sel.map((x) => x.slice(1))]));
-    requestAnimationFrame(() => { const el = sel.map((q) => document.querySelector(q)).find(Boolean); if (el) { el.scrollIntoView({ block: "center" }); el.focus({ preventScroll: true }); } });
+    requestAnimationFrame(() => { const el = sel.map((q) => document.querySelector(q)).find(Boolean); if (el) { revealField(el); el.scrollIntoView({ block: "center" }); el.focus({ preventScroll: true }); } });
   };
   const back = liveStatus === "published" && liveCat && !liveCat.hidden ? { label: "Back to resource", to: learnGuidePath(gid) }
     : cat && !cat.hidden ? { label: "Back to category", to: learnCategoryPath(cat.id), note: liveStatus === "never" ? "This resource hasn't been published yet, so it doesn't have a page." : "This resource isn't published, so learners can't open it." }

@@ -38,7 +38,7 @@ import {
   useCourses, useCourse, useLessons, useImageUrl, setCourseStatus, setContentStatus, deleteCourseHard,
   uploadImage, deleteImage, savePurposeVideo,
   useGuides, usePaths, useGuide, usePathDoc, useManyDocs, useGuideDrafts, createPath, updatePath, deletePathHard,
-  useCategoryRecords, useTopicRecords, useCategoryIndex, useCategoryArt, createCategory, updateCategory, setCategoryHidden, reorderCategories,
+  useCategoryRecords, useTopicRecords, useCategoryIndex, useCategoryArt, updateCategory, setCategoryHidden, reorderCategories,
   createDefaultCategories, categoryReferences, createTopic, updateTopic, topicReferences, deleteTopic,
   usePendingCleanup, pathsUsingCourse,
   fetchVideoMetadata,

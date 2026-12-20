@@ -173,13 +173,9 @@ export function retryCategoryReads() {
   restartShared(docKey("academySettings/categoryIndex"), startDoc("academySettings/categoryIndex"), D_IDLE);
 }
 const stamp = (me, create = false) => ({ updatedAt: serverTimestamp(), updatedBy: me.id, ...(create ? { createdAt: serverTimestamp(), createdBy: me.id } : {}) });
-/* Create: id = slug of the name (stable afterwards); refuses a taken id. */
-export async function createCategory(me, { name, description = "", short = "" }, existingIds = []) {
-  let id = slugId(name);
-  if (existingIds.includes(id)) throw new Error(`A category with the id “${id}” already exists. Choose a different name.`);
-  await setDoc(doc(db, "academyCategories", id), { name: String(name).trim().slice(0, 60), short: String(short || "").trim().slice(0, 30), description: String(description || "").slice(0, 300), order: existingIds.length, hidden: false, cover: null, ...stamp(me, true) });
-  return id;
-}
+/* Categories are created only as hidden drafts (createCategoryDraft below), so a new
+   category and its hidden-index entry are written together. The older direct creator
+   (createCategory) had no callers and was removed. */
 export const updateCategory = (me, id, patch) => updateDoc(doc(db, "academyCategories", id), { ...patch, ...stamp(me) });
 /* v6 workspace: a NEW category is created as a private draft (hidden) the
    moment it has a name (or needs an id for its cover). The id is a slug plus a
@@ -438,8 +434,8 @@ export const useLessons = (courseId, enabled = true) =>
 export const usePurposeVideo = () => useDocState(`academySettings/${PURPOSE_DOC}`, true);
 /* Category artwork: { art: { [categoryId]: imageRef } } — ids are fixed in code. */
 export const useCategoryArt = () => useDocState("academySettings/categories", true);
-export const saveCategoryArt = (me, art) =>
-  setDoc(doc(db, "academySettings/categories"), { art, updatedAt: serverTimestamp(), updatedBy: me.id });
+/* Legacy artwork is read-only: category covers replaced it. Its unused writer
+   (saveCategoryArt, which replaced the whole map) was removed. */
 /* "Start here" introduction watched flag (the learner's own). */
 export const useIntroState = (uid) => useDocState(uid ? `learnerProgress/${uid}/intro/purposeVideo` : null, !!uid);
 export const setIntroWatched = (uid, watched) =>
@@ -1035,6 +1031,13 @@ async function safeToDeleteFor(courseId, paths) {
   return own.filter((p) => !keep.has(p));
 }
 
+/* An image left behind by a clean-up that couldn't delete it: recorded in the issue log
+   so an admin can find it after the editor is closed (the editor also retries it after
+   its next save). Never throws. */
+export function reportImageCleanupFailure(paths, where) {
+  if (!paths || !paths.length) return;
+  Promise.resolve(logIssue({ kind: "error", action: "academy image clean-up incomplete", note: String(where || ""), message: paths.join(", ").slice(0, 900) })).catch(() => {});
+}
 export async function deleteImage(path) {
   const [{ ref, deleteObject }, st] = await Promise.all([guardedImport("firebase/storage", () => import("firebase/storage")), getStorageInstance()]);
   await deleteObject(ref(st, path));
@@ -1122,9 +1125,13 @@ export async function imageObjectUrl(path, opts) {
    whether or not it was cached yet. Results are applied only by the effect run
    that asked for them: after the path changes, an older request finishing (or
    timing out) late can't overwrite the newer image's state. */
+/* A download cancelled because the session changed (sign-out / account switch cleared the
+   queue, or a finished download belonged to the old session) is asked for again while the
+   component still needs it, under the new session — it never stays "loading". */
 export function useImageUrl(imageRef, visible = true) {
   const path = imageRef?.path || null;
   const [state, setState] = useState(() => ({ path, url: path ? cachedImageUrl(path) : null, error: false }));
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     if (!path) return undefined;
     retainImage(path);
@@ -1138,15 +1145,21 @@ export function useImageUrl(imageRef, visible = true) {
     setState({ path, url: null, error: false });
     let current = true;
     let waiting = true;
+    const g = sessionGen();
     const req = requestImage(path, { waiter: true });
     req.promise.then(
       (url) => { waiting = false; if (current) setState({ path, url, error: false }); },
-      (e) => { waiting = false; if (current && e?.code !== "cancelled") setState({ path, url: null, error: true }); });
+      (e) => {
+        waiting = false;
+        if (!current) return;
+        if (e?.code !== "cancelled") setState({ path, url: null, error: true });
+        else if (sessionGen() !== g) setAttempt((n) => n + 1);   // the session changed: ask again
+      });
     return () => {
       current = false;
       if (waiting && req.job) withdraw(path, req.job);
     };
-  }, [path, visible]);
+  }, [path, visible, attempt]);
   return state.path === path ? state : { path, url: null, error: false };
 }
 export const _resetImageCacheForTests = () => { clearAcademySession(); _clearImagePinsForTests(); _active = 0; };
