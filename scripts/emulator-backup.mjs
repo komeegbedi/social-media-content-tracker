@@ -7,8 +7,10 @@
    node scripts/emulator-backup.mjs verify <export folder> --project <id> --bucket <bucket>
    node scripts/emulator-backup.mjs manifest --project <id> --bucket <bucket>   (emulator hosts from env)
 
-   snapshot: fingerprints the LIVE data, exports into a NEW folder <stamp>-<kind>.partial,
-   renames it when the export is complete, writes manifest-live.json, optionally restores it
+   snapshot: fingerprints the LIVE data, exports into a NEW staging folder <stamp>-<kind>.partial
+   (never loaded or pruned), and only once the export is COMPLETE promotes it to its final
+   <stamp>-<kind> name — stamped at completion and always newer than every existing snapshot
+   (promoteExport) — with manifest-live.json inside; optionally restores it
    into a separate throwaway emulator on its own ports and compares (verify.json), then prunes
    only verified, tool-named periodic/on-exit snapshots beyond --keep (planRetention).
    Nothing is ever overwritten. Read-only toward the running emulators (export only). */
@@ -19,7 +21,8 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-import { backupRoot, assertSafeBackupRoot, snapshotName, parseSnapshotName, planRetention, compareManifests, isInside } from "./emulatorBackup.js";
+import { backupRoot, assertSafeBackupRoot, snapshotName, parseSnapshotName, planRetention, compareManifests, isInside,
+  authFingerprint, parseManifest, exportLooksComplete, promoteExport, waitForReady, stopChild } from "./emulatorBackup.js";
 
 const REPO = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FIREBASE = path.join(REPO, "node_modules", ".bin", "firebase");
@@ -50,16 +53,16 @@ async function manifest({ project, bucket }) {
   for (const c of await db.listCollections()) await walk(c);
   docs.sort((a, b) => (a[0] < b[0] ? -1 : 1));
   const byCollection = {}; for (const [p] of docs) { const top = p.split("/")[0]; byCollection[top] = (byCollection[top] || 0) + 1; }
+  // Auth: whitelisted, non-secret fields only (see authFingerprint); never printed.
   const users = []; let token;
-  do { const r = await getAuth().listUsers(1000, token); users.push(...r.users.map((u) => `${u.uid}|${u.email || ""}|${u.providerData.map((p) => p.providerId).join(",")}`)); token = r.pageToken; } while (token);
-  users.sort();
+  do { const r = await getAuth().listUsers(1000, token); users.push(...r.users.map((u) => ({ uid: u.uid, email: u.email, emailVerified: u.emailVerified, disabled: u.disabled, providerIds: u.providerData.map((p) => p.providerId) }))); token = r.pageToken; } while (token);
   let files = [];
   try { [files] = await getStorage().bucket().getFiles(); } catch (e) { if (!/not found|404/i.test(String(e.message))) throw e; }
   const objs = files.map((f) => `${f.name}|${f.metadata.md5Hash || ""}|${f.metadata.size || 0}`).sort();
   return {
     project, bucket, at: new Date().toISOString(),
     firestore: { docs: docs.length, byCollection, digest: sha(docs.map((d) => d.join("\t")).join("\n")) },
-    auth: { users: users.length, digest: sha(users.join("\n")) },
+    auth: authFingerprint(users),
     storage: { objects: objs.length, bytes: files.reduce((n, f) => n + Number(f.metadata.size || 0), 0), digest: sha(objs.join("\n")) },
   };
 }
@@ -77,7 +80,14 @@ async function verify(dir, { project, bucket }) {
   // Without it (a shutdown export — the emulators were already gone): a RESTORE CHECK —
   // the export must load into a throwaway emulator; what it contains is recorded.
   const liveFile = path.join(dir, "manifest-live.json");
-  const live = fs.existsSync(liveFile) ? JSON.parse(fs.readFileSync(liveFile, "utf8")) : null;
+  let live = null;
+  if (fs.existsSync(liveFile)) {
+    // A damaged live manifest means the snapshot can't be compared: record that (fail closed),
+    // never fall back to the weaker restore-check, and never echo the file's bytes.
+    const p = parseManifest(fs.readFileSync(liveFile, "utf8"));
+    if (!p.ok) { const result = { ok: false, mode: "compare", diffs: [`manifest-live.json: ${p.reason}`], at: new Date().toISOString() }; fs.writeFileSync(path.join(dir, "verify.json"), JSON.stringify(result, null, 2)); return result; }
+    live = p.manifest;
+  }
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "ifcverify-"));        // temporary work only (never the backup)
   for (const f of ["firestore.rules", "storage.rules"]) fs.symlinkSync(path.join(REPO, f), path.join(work, f));
   const h = "127.0.0.1", P = VERIFY_PORTS;
@@ -87,17 +97,19 @@ async function verify(dir, { project, bucket }) {
   const child = spawn(FIREBASE, ["emulators:start", "--config", path.join(work, "firebase.json"), "--project", project, "--only", "firestore,auth,storage", "--import", dir],
     { cwd: work, env: { ...process.env, TMPDIR: work }, stdio: ["ignore", "pipe", "pipe"] });
   let log = ""; child.stdout.on("data", (b) => { log += b; }); child.stderr.on("data", (b) => { log += b; });
-  const ready = await new Promise((res) => { const t = setInterval(() => { if (/All emulators ready/.test(log)) { clearInterval(t); res(true); } if (child.exitCode !== null) { clearInterval(t); res(false); } }, 300); setTimeout(() => { clearInterval(t); res(false); }, 180000); });
+  child.on("error", (e) => { log += `\nspawn error: ${e.code || e.message}`; });   // a spawn failure must not crash the process
   let result;
   try {
-    if (!ready) throw new Error(`verify emulators didn't start:\n${log.slice(-2000)}`);
+    // Bounded, event-driven wait: the timer and listeners are always released (waitForReady).
+    const ready = await waitForReady(child, () => /All emulators ready/.test(log), { timeoutMs: 180000 });
+    if (!ready.ready) throw new Error(`verify emulators didn't start (${ready.reason}):\n${log.slice(-2000)}`);
     const restored = manifestOf({ project, bucket, firestore: `${h}:${P.firestore}`, auth: `${h}:${P.auth}`, storage: `${h}:${P.storage}` });
     if (live) { const diffs = compareManifests(live, restored); result = { ok: diffs.length === 0, mode: "compare", diffs, restored, at: new Date().toISOString() }; }
     else { fs.writeFileSync(path.join(dir, "manifest-restored.json"), JSON.stringify(restored, null, 2)); result = { ok: true, mode: "restore-check", diffs: [], restored, at: new Date().toISOString() }; }
   } catch (e) { result = { ok: false, diffs: [String(e.message || e)], at: new Date().toISOString() }; }
   finally {
-    child.kill("SIGINT");
-    await new Promise((res) => { if (child.exitCode !== null) return res(); child.on("exit", res); setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* gone */ } res(); }, 30000); });
+    const stopped = await stopChild(child, { graceMs: 30000, killWaitMs: 10000 });   // no timer left behind
+    if (!stopped.exited) console.error("emulator-backup: the verification emulator did not exit; its ports may still be in use");
     fs.rmSync(work, { recursive: true, force: true });
   }
   fs.writeFileSync(path.join(dir, "verify.json"), JSON.stringify(result, null, 2));
@@ -110,15 +122,15 @@ async function snapshot(o) {
   const dest = path.resolve(o.dest);
   if (!isInside(dest, root)) throw new Error(`--dest ${dest} must be inside the backup root ${root}`);
   fs.mkdirSync(dest, { recursive: true, mode: 0o700 });
-  const name = snapshotName(o.kind || "manual");
-  const final = path.join(dest, name), partial = `${final}.partial`;
-  if (fs.existsSync(final) || fs.existsSync(partial)) throw new Error(`refusing to overwrite ${final}`);
+  const kind = o.kind || "manual";
+  // Staging folder: never selectable as a restore point; promoted only once complete.
+  const partial = path.join(dest, `${snapshotName(kind)}.partial`);
+  if (fs.existsSync(partial)) throw new Error(`refusing to overwrite ${partial}`);
   const live = manifestOf(o);
   const r = spawnSync(FIREBASE, ["emulators:export", partial, "--config", path.resolve(o.config), "--project", o.project], { encoding: "utf8", cwd: path.dirname(path.resolve(o.config)), env: { ...process.env, TMPDIR: o.tmpdir || process.env.TMPDIR } });
-  if (r.status !== 0 || !fs.existsSync(path.join(partial, "firebase-export-metadata.json"))) throw new Error(`export failed (folder left as ${partial}):\n${r.stdout}\n${r.stderr}`);
+  if (r.status !== 0 || !exportLooksComplete(partial)) throw new Error(`export failed (folder left as ${partial}):\n${r.stdout}\n${r.stderr}`);
   fs.writeFileSync(path.join(partial, "manifest-live.json"), JSON.stringify(live, null, 2));
-  fs.renameSync(partial, final);
-  fs.chmodSync(final, 0o700);
+  const final = promoteExport(partial, dest, kind, { root });
   let v = null;
   if (o.verify) v = await verify(final, o);
   const entries = fs.readdirSync(dest).filter((n) => parseSnapshotName(n)).map((n) => {
@@ -133,7 +145,7 @@ async function snapshot(o) {
 async function main() {
   const a = args(process.argv.slice(2)); const cmd = a._[0];
   if (cmd === "manifest") { console.log(JSON.stringify(await manifest({ project: a.project, bucket: a.bucket }))); return; }
-  if (cmd === "verify") { const r = await verify(path.resolve(a._[1]), { project: a.project, bucket: a.bucket }); console.log(JSON.stringify({ ok: r.ok, diffs: r.diffs })); process.exitCode = r.ok ? 0 : 1; return; }
+  if (cmd === "verify") { const r = await verify(path.resolve(a._[1]), { project: a.project, bucket: a.bucket }); console.log(JSON.stringify({ ok: r.ok, mode: r.mode, diffs: r.diffs })); process.exitCode = r.ok ? 0 : 1; return; }
   if (cmd === "snapshot") {
     for (const k of ["config", "project", "bucket", "firestore", "auth", "storage", "dest"]) if (!a[k]) throw new Error(`--${k} is required`);
     const r = await snapshot(a);
