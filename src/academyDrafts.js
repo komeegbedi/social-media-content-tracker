@@ -34,8 +34,23 @@ const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => obj && obj[k] 
 // New text is authored in Markdown format version 2 (escapes); existing records
 // without `mdVersion` stay version 1 (legacy rules) until edited visually.
 export const blankCourse = (category = "") => ({ mdVersion: 2, title: "", category, level: "beginner", about: "", outcomes: [], requirements: [], cover: null, previewVideo: null, topicIds: [], topics: [], modules: [{ id: "m1", title: "", lessonIds: [] }] });
-export const isMeaningfulCourse = (course, lessons) =>
-  !!(String(course.title || "").trim() || course.cover || String(course.about || "").trim() || Object.keys(lessons || {}).length);
+// Anything the author has entered on the new-course screen counts, not only the
+// title/cover/about/lessons: otherwise the first save is skipped and edits to
+// the other fields (sections, outcomes, topics, trailer…) are silently lost.
+const filledText = (v) => !!String(v ?? "").trim();
+const anyFilled = (arr) => Array.isArray(arr) && arr.some(filledText);
+export const isMeaningfulCourse = (course, lessons) => {
+  const c = course || {};
+  const mods = Array.isArray(c.modules) ? c.modules : [];
+  const prior = c.priorKnowledge || {};
+  return !!(filledText(c.title) || c.cover || filledText(c.about) || Object.keys(lessons || {}).length
+    || anyFilled(c.outcomes) || anyFilled(c.requirements)
+    || (Array.isArray(c.topicIds) && c.topicIds.length) || (Array.isArray(c.topics) && c.topics.length)
+    || c.previewVideo
+    || (Array.isArray(prior.courseIds) && prior.courseIds.length) || filledText(prior.note)
+    || mods.length > 1 || mods.some((m) => filledText(m?.title))
+    || (c.level && c.level !== "beginner"));
+};
 
 /* Working copy from the live docs (first edit of a published/legacy course). */
 export function draftFromLive(liveCourse, liveLessons, quizKeys = {}) {

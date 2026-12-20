@@ -1,11 +1,12 @@
 /* ===================================================================
    Task detachment for user removal — the tasks_detached saga phase.
 
-   Identity: a task's people are matched by UID (ownerUid, support[].uid) and,
-   for legacy tasks, by DISPLAY NAME (task.owner, support[].name) — the removed
-   user's name is preserved on the tombstone precisely so legacy tasks still
-   resolve. detachPatch keeps ownerUid and the authoritative assigneeUids set
-   in step.
+   Identity: UID first. An entry that carries a uid (ownerUid, support[].uid)
+   matches by uid only, so a namesake is never touched. A name-only entry matches
+   by DISPLAY NAME only on a legacy task (no assigneeUids) — the removed user's
+   name is preserved on the tombstone precisely so legacy tasks still resolve.
+   Same rule as the removal dialog's task count (RemoveUserModal). detachPatch
+   keeps ownerUid and the authoritative assigneeUids set in step.
 
    Posted tasks are HISTORY and are never touched — the removed user stays in the
    record of what shipped. Only active staffing is changed.
@@ -49,13 +50,15 @@ function validatePolicy(policy, byUid, removedUid) {
 
 /* Pure per-task patch. Returns null when the user isn't on the task (→ idempotent
    no-op on a re-run). Owner → reassigned or set Pending; crew → removed. Never
-   called for Posted tasks. Matches by UID when available (rename-safe) AND legacy
-   name, and MAINTAINS the stable identity fields: ownerUid + the authoritative
+   called for Posted tasks. Matches by uid where the entry has one (rename-safe,
+   namesake-safe), by name only for name-only entries on legacy tasks, and
+   MAINTAINS the stable identity fields: ownerUid + the authoritative
    assigneeUids set (so a removed user's uid is dropped and a reassignment target's
    uid is added — keeping production access correct after removal/reassignment). */
 function detachPatch(task, userName, mode, resolvedTargetName, removedUid, resolvedTargetUid) {
   const support = Array.isArray(task.support) ? task.support : [];
-  const matches = (val, uid) => val === userName || (!!removedUid && uid === removedUid);
+  const legacy = !Array.isArray(task.assigneeUids);
+  const matches = (val, uid) => (uid ? !!removedUid && uid === removedUid : legacy && val === userName);
   const isOwner = matches(task.owner, task.ownerUid);
   const crewHas = support.some((s) => s && matches(s.name, s.uid));
   if (!isOwner && !crewHas) return null;
