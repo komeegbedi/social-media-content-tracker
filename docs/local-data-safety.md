@@ -27,13 +27,31 @@ are excluded from source snapshots.
 npm run dev:emulators          # = node scripts/dev-emulators.mjs
 ```
 
-* Loads the newest **verified** snapshot (or `--from <folder>`). With none, it says
-  so and starts empty.
+* Loads the newest **verified**, complete snapshot (or `--from <folder>`, which
+  must be a complete export). With none, it says so and starts empty. It names
+  newer snapshots it skipped because they aren't verified, and any incomplete or
+  `.partial` staging folders, so they can be checked by hand.
 * Every 10 minutes (`--every`) takes a `periodic` snapshot; every 6th
   (`--verify-every`) is restored into a separate throwaway emulator and compared
   (`verify.json`). Periodic snapshots matter because an abrupt restart skips the
   shutdown export.
-* On Ctrl+C it exports into a new `on-exit` folder and restore-checks it.
+* On Ctrl+C (or SIGTERM/SIGHUP) it forwards **one** stop signal to the emulators
+  (repeats are ignored, so a second Ctrl+C can't abort the export), which export
+  into a `<stamp>-on-exit.partial-*` staging folder. Only a complete export is
+  then renamed to its final `on-exit` name and restore-checked; a failed or
+  partial export stays in its staging folder and the launcher exits non-zero.
+* Snapshot names carry the time the export **completed** (UTC), never the time
+  the session started, and are always later than every existing tool-named
+  snapshot in the folder. So the newest name is the newest data: a shutdown
+  export always sorts after the periodic snapshots of the same session.
+  Folders ending in `.partial` / `.partial-*` are staging folders: never
+  restore points, never pruned automatically.
+* Verification compares document, account and object counts and content
+  digests. Auth content is fingerprinted from non-secret fields only (uid,
+  email, verified and disabled flags, providers), so the same number of
+  different accounts doesn't pass. A digest missing from either manifest, or a
+  damaged manifest, is a failure, never a pass. Manifests from before this
+  change (Auth `digest` only) still compare on that digest.
 * Nothing is ever overwritten. Retention removes only verified, tool-named
   `periodic` / `on-exit` snapshots beyond the newest 12, and always leaves at
   least 3 verified ones. `manual`, `pre-restart`, unverified and foreign folders
@@ -75,3 +93,10 @@ Run: `npm run test:safety`.
    sub-document, an Auth user and a Storage object were all back.
 4. Ctrl+C wrote a new `on-exit` export, restore-checked; the earlier snapshot was
    kept.
+
+Re-checked 2026-12-20 on throwaway project `demo-backup-roundtrip`: exports of
+empty and seeded emulators are recognised as complete; a seeded export (two
+synthetic accounts, one disabled, one with two providers) verified identical;
+the same export against a manifest with different Auth content (same count)
+failed; a pre-change manifest still verified; a damaged manifest failed
+without starting an emulator.
