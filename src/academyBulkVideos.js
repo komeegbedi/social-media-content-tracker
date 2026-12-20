@@ -13,7 +13,9 @@ import { parseVideoLink } from "./academyVideo.js";
 
 export const BULK_VIDEO_MAX = 50;
 // The most lessons one section holds — the saved outline keeps at most this many per section.
-export const SECTION_LESSON_MAX = 200;
+// The section limit is defined once, with the other outline limits (academyCapacity.js).
+import { SECTION_LESSON_MAX } from "./academyCapacity.js";
+export { SECTION_LESSON_MAX };
 
 export const bulkVideoKey = (v) => (v && v.provider && v.id ? `${v.provider}:${v.id}` : null);
 
@@ -39,11 +41,13 @@ export function planBulkVideos(text, { existing = [], room = SECTION_LESSON_MAX 
 }
 
 /* After a batch is added: the lines still to deal with — the ones that need
-   fixing and the ones past the limit — in the order they were pasted. */
-export function leftoverLines(plan) {
+   fixing, the ones past the limit, and any valid rows that couldn't be added
+   (`notAdded`, e.g. the section filled up meanwhile) — in the order they were pasted. */
+export function leftoverLines(plan, notAdded = []) {
   return [
     ...plan.rows.filter((r) => r.status === "invalid").map((r) => ({ at: r.at, line: r.line })),
     ...plan.restRows,
+    ...notAdded.map((r) => ({ at: r.at, line: r.line })),
   ].sort((a, b) => a.at - b.at).map((r) => r.line);
 }
 

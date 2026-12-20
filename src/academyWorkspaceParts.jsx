@@ -17,7 +17,7 @@ import { isSafeHref, MARKDOWN_HELP, MARKDOWN_HELP_V2, MD_LEGACY, MD_CURRENT } fr
 import { markdownToHtml, htmlToMarkdown, canEditVisually } from "./academyRichText.js";
 import { LinkPopover, linkContext, createLink, updateLink, removeLink, unlinkRange, relinkRange, openLinkSafely } from "./academyLinkEditor.jsx";
 import { newId, DEFAULT_PASS_MARK } from "./academyProgress.js";
-import { isMeaningfulCourse, planDraftLessonWrites, mergeHead } from "./academyDrafts.js";
+import { isMeaningfulCourse, planDraftLessonWrites, refreshHead } from "./academyDrafts.js";
 import { isOnline, isOfflineError } from "./useOnline.js";
 import { normalizeLinkInput, isValidResourceUrl, newLink, applyLinkMeta, sourceLabel } from "./academyLinks.js";
 import { loadCourseWorkspace, saveCourseDraft, cleanupDraftImages, fetchLinkMetadata, useDraftHead } from "./academyData.js";
@@ -27,6 +27,11 @@ import { textUsage } from "./academyTextLimit.js";
    Course draft store
    ===================================================================== */
 const SAVE_DELAY = 800;
+// How long Publish / Preview / a leave-save wait for a save that is still running. When it
+// is still running after that, they stop with a message — they never go on as if it had
+// finished (its revision isn't confirmed yet).
+export const SAVE_WAIT_MS = 60000;
+const CONFLICT_MESSAGE = "Someone else saved changes to this course while you were editing.";
 /* useCourseDraft(cid, me, { blank }) → {
      status: "loading" | "ready" | "missing" | "error",
      model: { course, lessons, head:{rev,publishedRev}, draftExists, liveCourse, liveLessons },
@@ -50,6 +55,7 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
   const saving = useRef(false);
   const again = useRef(false);
   const remoteRev = useRef(0);
+  const refreshGen = useRef(0);                             // only the latest published-side refresh applies
   const onFirst = useRef(onFirstSave); onFirst.current = onFirstSave;
   const meRef = useRef(me); meRef.current = me;
 
@@ -113,7 +119,7 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
     // A failing first-save callback must not turn a SUCCESSFUL save into a reported failure.
     if (wasNew && onFirst.current) { try { onFirst.current(); } catch { /* the save itself succeeded */ } }
     if (images.current.size) { const cands = [...images.current]; images.current.clear(); cleanupDraftImages(cid, cands, () => m.current).catch(() => {}); }
-    if (remoteRev.current > rev) setSave({ state: "conflict", message: "Someone else saved changes to this course while you were editing." });
+    if (remoteRev.current > rev) setSave({ state: "conflict", message: CONFLICT_MESSAGE });
     if (again.current || stillDirty) { again.current = false; timer.current = setTimeout(() => flush(), 150); }
     return rev;
   }, [cid]);   // stable: `me` is read through a ref, so a new profile object never re-creates flush
@@ -125,8 +131,14 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
     const r = Number(head.data?.rev || 0);
     remoteRev.current = r;
     if (!m.current || saving.current) return;
-    if (r > Number(m.current.head.rev || 0)) setSave({ state: "conflict", message: "Someone else saved changes to this course while you were editing." });
+    if (r > Number(m.current.head.rev || 0)) setSave({ state: "conflict", message: CONFLICT_MESSAGE });
   }, [head.data?.rev]);
+  // Wait for a running save to finish; if it's still running after SAVE_WAIT_MS, stop with
+  // a message rather than carry on with a revision that isn't confirmed yet.
+  const waitIdle = async () => {
+    for (let i = 0; saving.current && i < SAVE_WAIT_MS / 100; i++) await new Promise((r) => setTimeout(r, 100));
+    if (saving.current) throw Object.assign(new Error("A save is still in progress. Wait a moment, then try again."), { code: "saving" });
+  };
 
   // Leaving with unsaved work: try a last save, and ask the browser to warn.
   useEffect(() => {
@@ -164,27 +176,42 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
     /* Wait for in-flight saves, then save everything still dirty. Resolves to
        the saved rev, or throws with the reason (used before Publish/Preview). */
     settle: async ({ force = false } = {}) => {
-      for (let i = 0; i < 100 && saving.current; i++) await new Promise((r) => setTimeout(r, 100));
+      await waitIdle();
       for (let i = 0; i < 3 && (isDirty() || (force && !m.current.draftExists)); i++) {
         const r = await flush({ force });
         if (r == null && !saving.current) break;
-        for (let j = 0; j < 100 && saving.current; j++) await new Promise((res) => setTimeout(res, 100));
+        await waitIdle();
       }
       if (isDirty() || (force && !m.current.draftExists)) throw new Error("Your latest changes haven't saved yet. Fix the save problem shown at the top, then try again.");
+      // The baseline is confirmed only while no other save has been seen since.
+      if (remoteRev.current > Number(m.current.head.rev || 0)) throw Object.assign(new Error(CONFLICT_MESSAGE), { code: "conflict" });
       return m.current.head.rev;
     },
-    /* Re-read only the published side + head after a publish (no skeleton flash). */
+    /* Re-read only the published side after a publish (no skeleton flash). The editing
+       baseline and the editor's content are left as they are (refreshHead): a newer draft
+       saved by someone else is reported as a conflict, never adopted silently. Only the
+       latest refresh applies; one that read before a reload is ignored. */
     refreshLive: async () => {
+      const g = gen.current, rg = ++refreshGen.current;
       const r = await loadCourseWorkspace(cid);
-      commit({ ...m.current, head: mergeHead(m.current.head, r.head), liveCourse: r.liveCourse, liveLessons: r.liveLessons, draftExists: r.draftExists || m.current.draftExists });
+      if (g !== gen.current || rg !== refreshGen.current || !m.current) return;
+      const h = refreshHead(m.current.head, r.head);
+      commit({ ...m.current, head: h.head, ...(h.stale ? {} : { liveCourse: r.liveCourse, liveLessons: r.liveLessons }), draftExists: r.draftExists || m.current.draftExists });
+      if (h.remoteAhead) {
+        remoteRev.current = Math.max(remoteRev.current, h.remoteRev);
+        if (!saving.current) setSave({ state: "conflict", message: CONFLICT_MESSAGE });   // a running save reports it when it ends
+      }
     },
+    /* A conflict found outside the store (a publish refused because the draft moved on):
+       keep everything typed here and ask, as for a save conflict. */
+    markConflict: () => setSave({ state: "conflict", message: CONFLICT_MESSAGE }),
     ensureSaved: async () => { if (!m.current.draftExists) await flush({ force: true }); if (!m.current.draftExists) throw new Error("Couldn't create the draft yet. Check your connection and try again."); return { courseId: cid }; },
     reloadFromServer: () => load(),
     overwriteRemote: async () => { const r = Number(head.data?.rev || 0); commit({ ...m.current, head: { ...m.current.head, rev: r } }); dirty.current.writeAll = true; dirty.current.course = true; setSave({ state: "pending", message: "" }); await flush(); },
     /* Publishing bumps the draft's rev too. Run it as OUR write so the
        "changed elsewhere" watcher doesn't mistake it for another editor. */
     runPublish: async (fn) => {
-      for (let i = 0; i < 100 && saving.current; i++) await new Promise((r) => setTimeout(r, 100));
+      await waitIdle();
       saving.current = true;
       try {
         const res = await fn();
@@ -192,7 +219,7 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
         return res;
       } finally {
         saving.current = false;
-        if (remoteRev.current > Number(m.current.head.rev || 0)) setSave({ state: "conflict", message: "Someone else saved changes to this course while you were editing." });
+        if (remoteRev.current > Number(m.current.head.rev || 0)) setSave({ state: "conflict", message: CONFLICT_MESSAGE });
         // Edits typed while publishing were held back (flush deferred them): save them now.
         else if (again.current || isDirty()) { again.current = false; schedule(); }
       }

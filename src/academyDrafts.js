@@ -99,12 +99,27 @@ export function planDraftLessonWrites(lessons, touchedIds, { writeAll = false } 
 
 /* The draft head only ever moves forward: a refresh that read the server before our own
    later save committed must not move rev/publishedRev back (the next save would then
-   look like a conflict). */
+   look like a conflict). Use it only for a head THIS editor's own confirmed operation
+   produced (its publish); a head read from the server goes through refreshHead. */
 export function mergeHead(local, server) {
   const l = local || {}, s = server || {};
   return { ...l, ...s,
     rev: Math.max(Number(l.rev || 0), Number(s.rev || 0)),
     publishedRev: Math.max(Number(l.publishedRev || 0), Number(s.publishedRev || 0)) };
+}
+
+/* A refresh of the PUBLISHED side (after a publish, or "refresh status"). The editing
+   baseline `rev` is the revision whose content this editor holds: a refresh never
+   changes it, in either direction — adopting a newer server rev without its content
+   would let the next save overwrite another editor's work, and a stale read must not
+   move it back. publishedRev only moves forward. A response older than what the editor
+   already knows about the published side (`stale`) must not replace the published data.
+   `remoteAhead`: the server holds a newer draft than this editor's baseline. */
+export function refreshHead(local, server) {
+  const l = local || {}, s = server || {};
+  const rev = Number(l.rev || 0), sRev = Number(s.rev || 0);
+  const lPub = Number(l.publishedRev || 0), sPub = Number(s.publishedRev || 0);
+  return { head: { ...l, rev, publishedRev: Math.max(lPub, sPub) }, remoteAhead: sRev > rev, remoteRev: sRev, stale: sPub < lPub };
 }
 
 /* Image references (app-owned uploads) — used so clean-up never deletes an

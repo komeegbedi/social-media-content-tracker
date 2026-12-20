@@ -24,7 +24,7 @@ import { courseCounters, newId, toMs, normalizeCategory, normalizeTopics, nameKe
   isAcademyEditor, ACADEMY_CATEGORIES, LEGACY_CATEGORY_IDS, quizMode, publishBlockers, flatLessons, categoryIdFromName } from "./academyProgress.js";
 import { videoRecord } from "./academyVideo.js";
 import { fitText } from "./academyTextLimit.js";
-import { SECTION_LESSON_MAX } from "./academyBulkVideos.js";
+import { SECTION_MAX, writeSizeRefusal } from "./academyCapacity.js";
 import { createStarterCategories } from "./academyBootstrap.js";
 import { runCourseDeletion, pathsReferencingCourse, REF, classifyImageRefs, PENDING_IMAGES_MAX } from "./academyDeletion.js";
 import { courseRow } from "./academyCategoryDeletion.js";
@@ -608,13 +608,22 @@ export const shapePriorKnowledge = (pk, selfId = null) => ({
   courseIds: [...new Set(((pk && pk.courseIds) || []).map(String))].filter((id) => id && id !== selfId).slice(0, 10),
   note: String((pk && pk.note) || "").trim().slice(0, 300),
 });
+/* The outline as stored: every section and every lesson id — never cut off to fit
+   (academyCapacity.js). More sections than the rules accept is refused with a message
+   the editor shows; a section that is already over the lesson limit (an older course)
+   is kept in full, and publishing asks for it to be split first. */
+const outlineShape = (modules) => {
+  const mods = Array.isArray(modules) ? modules : [];
+  if (mods.length > SECTION_MAX) throw Object.assign(new Error(`A course can have up to ${SECTION_MAX} sections. Remove or merge sections, then try again.`), { code: "too-large" });
+  return mods.map((m) => ({ id: m.id || newId(), title: String(m.title || "").slice(0, 120), lessonIds: [...(m.lessonIds || [])] }));
+};
 export const courseShape = (d) => ({
   title: String(d.title || "").trim().slice(0, 120),
   category: normalizeCategory(d.category), level: d.level, topics: normalizeTopics(d.topics), topicIds: topicIdsOf(d),
   about: fitText(d.about),
   outcomes: (d.outcomes || []).map((s) => String(s).trim()).filter(Boolean).slice(0, 20),
   requirements: (d.requirements || []).map((s) => String(s).trim()).filter(Boolean).slice(0, 20),
-  modules: (d.modules || []).slice(0, 50).map((m) => ({ id: m.id || newId(), title: String(m.title || "").slice(0, 120), lessonIds: (m.lessonIds || []).slice(0, SECTION_LESSON_MAX) })),
+  modules: outlineShape(d.modules),
   cover: d.cover || null,
   previewVideo: d.previewVideo ? videoRecord(d.previewVideo.ok ? d.previewVideo : { ok: true, ...d.previewVideo }) : null,
   // v6.6 "Recommended prior knowledge": advisory course ids + a short note (never a gate)
@@ -626,13 +635,9 @@ export const courseShape = (d) => ({
 /* v6.6: courses and lessons are only ever written through the workspace's
    draft → publish flow (saveCourseDraft / publishCourseDraft), which the rules
    and the server prerequisite check are built around. The pre-workspace direct
-   writers (createCourse, updateCourse, saveLesson, deleteLesson, getQuizKey)
-   were removed so nothing can save a live course or lesson another way. */
-export async function saveCourseOrder(me, courseId, course, modules, lessons) {
-  const patch = { modules: modules.map((m) => ({ id: m.id || newId(), title: String(m.title || "").slice(0, 120), lessonIds: (m.lessonIds || []).slice(0, SECTION_LESSON_MAX) })), updatedAt: serverTimestamp(), updatedBy: me.id };
-  Object.assign(patch, courseCounters({ ...course, modules: patch.modules }, lessons));
-  await updateDoc(doc(db, "courses", courseId), patch);
-}
+   writers (createCourse, updateCourse, saveLesson, deleteLesson, getQuizKey, and
+   the unused saveCourseOrder) were removed so nothing can save a live course or
+   lesson another way. */
 export async function setContentStatus(coll, me, id, status) {
   const patch = { status, updatedAt: serverTimestamp(), updatedBy: me.id };
   if (status === "published") patch.publishedAt = serverTimestamp();
@@ -1211,7 +1216,11 @@ export async function saveCourseDraft(me, cid, { course, lessons, dirtyLessonIds
     // even if a caller lists an id as both changed and deleted, a lesson the model still
     // has is written, never deleted.
     const plan = planDraftLessonWrites(lessons, [...dirtyLessonIds, ...deletedLessonIds], { writeAll: writeAll || !snap.exists() });
-    for (const id of plan.upserts) tx.set(doc(db, `courseDrafts/${cid}/lessons/${id}`), { ...shapeDraftLesson(lessons[id]), updatedAt: serverTimestamp() });
+    const shapedLessons = plan.upserts.map((id) => [id, shapeDraftLesson(lessons[id])]);
+    // Checked before the commit: an over-size save throws here, so nothing is written (academyCapacity.js).
+    const tooLarge = writeSizeRefusal([data, ...shapedLessons.map(([, l]) => l)], "save");
+    if (tooLarge) throw tooLarge;
+    for (const [id, l] of shapedLessons) tx.set(doc(db, `courseDrafts/${cid}/lessons/${id}`), { ...l, updatedAt: serverTimestamp() });
     for (const id of plan.deletes) tx.delete(doc(db, `courseDrafts/${cid}/lessons/${id}`));
     return rev;
   });
@@ -1282,7 +1291,10 @@ async function publishCourseDraftOnce(me, cid, expectedRev, { showCategory = fal
   // verdict — the checks above are for quick feedback only.
   const res = (await callFunction("checkCoursePrerequisites", { courseId: cid, rev: expectedRev })).data;
   if (!res.ok) throw Object.assign(new Error(res.issues[0]?.message || "Fix the problems listed, then publish."), { code: "blocked", blockers: res.issues.map((i) => i.message) });
-  if (2 + plan.upserts.length * 2 + plan.removes.length * 2 > 480) throw Object.assign(new Error("This course has too many lessons to publish in one step."), { code: "too-large" });
+  if (2 + plan.upserts.length * 2 + plan.removes.length * 2 > 480) throw Object.assign(new Error(`This publish would change ${plan.upserts.length + plan.removes.length} lessons, and up to 239 can be published at once. Nothing was published. Move some lessons into another course, then publish again.`), { code: "too-large" });
+  // Size, checked before anything is sent: the same documents the transaction writes (academyCapacity.js).
+  const tooLarge = writeSizeRefusal([courseShape(plan.course), ...plan.upserts.flatMap((u) => [lessonShape(u.live), ...(u.key ? [u.key] : [])])], "publish");
+  if (tooLarge) throw tooLarge;
   const newRev = await runTransaction(db, async (tx) => {
     const cur = await tx.get(draftRef(cid));
     if (!cur.exists() || Number(cur.data().rev) !== expectedRev) throw Object.assign(new Error("This course was changed somewhere else since you last saved. Reload to review the latest version, then publish."), { code: "conflict" });
