@@ -17,7 +17,7 @@ import { isSafeHref, MARKDOWN_HELP, MARKDOWN_HELP_V2, MD_LEGACY, MD_CURRENT } fr
 import { markdownToHtml, htmlToMarkdown, canEditVisually } from "./academyRichText.js";
 import { LinkPopover, linkContext, createLink, updateLink, removeLink, unlinkRange, relinkRange, openLinkSafely } from "./academyLinkEditor.jsx";
 import { newId, DEFAULT_PASS_MARK } from "./academyProgress.js";
-import { isMeaningfulCourse } from "./academyDrafts.js";
+import { isMeaningfulCourse, planDraftLessonWrites, mergeHead } from "./academyDrafts.js";
 import { isOnline, isOfflineError } from "./useOnline.js";
 import { normalizeLinkInput, isValidResourceUrl, newLink, applyLinkMeta, sourceLabel } from "./academyLinks.js";
 import { loadCourseWorkspace, saveCourseDraft, cleanupDraftImages, fetchLinkMetadata, useDraftHead } from "./academyData.js";
@@ -39,7 +39,11 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
   const [model, setModel] = useState(null);
   const [save, setSave] = useState({ state: "idle", message: "" });
   const m = useRef(null);                                   // latest model (for async flush)
-  const dirty = useRef({ course: false, lessons: new Set(), deleted: new Set(), writeAll: false });
+  // `lessons` = ids of lessons touched (added, edited or removed) since the last save. Whether
+  // each is written or deleted is decided from the model at save time (planDraftLessonWrites).
+  const dirty = useRef({ course: false, lessons: new Set(), writeAll: false });
+  const isDirty = () => dirty.current.course || dirty.current.lessons.size > 0;
+  const gen = useRef(0);                                    // bumped on every (re)load
   const images = useRef(new Set());                         // replaced uploads awaiting clean-up
   const timer = useRef(0);
   const saving = useRef(false);
@@ -51,12 +55,14 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
   const commit = (next) => { m.current = next; setModel(next); };
   const load = useCallback(async () => {
     setStatus("loading");
+    const g = ++gen.current;                                // a save started before this load is stale
     try {
       const r = await loadCourseWorkspace(cid);
+      if (g !== gen.current) return;
       if (!r.course && !blank) { setStatus("missing"); return; }
       const course = r.course || blank;
       commit({ course, lessons: r.lessons || {}, head: r.head, draftExists: r.draftExists, liveCourse: r.liveCourse, liveLessons: r.liveLessons });
-      dirty.current = { course: false, lessons: new Set(), deleted: new Set(), writeAll: !r.draftExists };
+      dirty.current = { course: false, lessons: new Set(), writeAll: !r.draftExists };
       setSave({ state: "idle", message: "" });
       setStatus("ready");
     } catch (e) { setStatus("error"); setSave({ state: "error", message: e?.message || "Couldn't load this course." }); }
@@ -67,33 +73,27 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
     clearTimeout(timer.current);
     const cur = m.current; if (!cur) return null;
     const d = dirty.current;
-    const anyDirty = d.course || d.lessons.size || d.deleted.size || (d.writeAll && cur.draftExists === false && force);
+    const anyDirty = d.course || d.lessons.size || (d.writeAll && cur.draftExists === false && force);
     if (!anyDirty && cur.draftExists) { setSave((s) => (s.state === "pending" ? { state: "saved", message: "" } : s)); return cur.head.rev; }
     if (!cur.draftExists && !force && !isMeaningfulCourse(cur.course, cur.lessons)) { setSave({ state: "idle", message: "" }); return null; }
     if (saving.current) { again.current = true; return null; }
     saving.current = true;
-    const snap = { course: d.course, lessons: new Set(d.lessons), deleted: new Set(d.deleted), writeAll: d.writeAll || !cur.draftExists };
-    dirty.current = { course: false, lessons: new Set(), deleted: new Set(), writeAll: false };
+    const g = gen.current;
+    const snap = { course: d.course, lessons: new Set(d.lessons), writeAll: d.writeAll || !cur.draftExists };
+    dirty.current = { course: false, lessons: new Set(), writeAll: false };
     setSave({ state: "saving", message: "" });
+    // Write or delete each touched lesson according to the model being saved.
+    const plan = planDraftLessonWrites(cur.lessons, [...snap.lessons], { writeAll: snap.writeAll });
+    let rev;
     try {
-      const rev = await saveCourseDraft(meRef.current, cid, { course: cur.course, lessons: cur.lessons, dirtyLessonIds: [...snap.lessons], deletedLessonIds: [...snap.deleted], baseRev: cur.head.rev, writeAll: snap.writeAll });
-      const wasNew = !cur.draftExists;
-      const after = { ...m.current, head: { ...m.current.head, rev }, draftExists: true };
-      commit(after);
-      saving.current = false;
-      const stillDirty = dirty.current.course || dirty.current.lessons.size || dirty.current.deleted.size;
-      setSave({ state: stillDirty ? "pending" : "saved", message: "" });
-      if (wasNew && onFirst.current) onFirst.current();
-      if (images.current.size) { const cands = [...images.current]; images.current.clear(); cleanupDraftImages(cid, cands, after).catch(() => {}); }
-      if (remoteRev.current > rev) setSave({ state: "conflict", message: "Someone else saved changes to this course while you were editing." });
-      if (again.current || stillDirty) { again.current = false; timer.current = setTimeout(() => flush(), 150); }
-      return rev;
+      rev = await saveCourseDraft(meRef.current, cid, { course: cur.course, lessons: cur.lessons, dirtyLessonIds: plan.upserts, deletedLessonIds: plan.deletes, baseRev: cur.head.rev, writeAll: snap.writeAll });
     } catch (e) {
-      saving.current = false;
-      // put the unsaved work back — nothing typed is ever lost
+      saving.current = false; again.current = false;
+      if (g !== gen.current) return null;                   // reloaded meanwhile: this attempt is moot
+      // put the unsaved work back — nothing typed is ever lost. Only WHICH lessons were
+      // touched is kept; the retry decides write vs delete from the model as it is then.
       dirty.current.course = dirty.current.course || snap.course;
       snap.lessons.forEach((x) => dirty.current.lessons.add(x));
-      snap.deleted.forEach((x) => dirty.current.deleted.add(x));
       dirty.current.writeAll = dirty.current.writeAll || snap.writeAll;
       if (e?.code === "conflict") setSave({ state: "conflict", message: e.message });
       // Draft saves are transactions, which can't be queued offline: say so, keep
@@ -102,6 +102,19 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
       else setSave({ state: "error", message: e?.code === "permission-denied" ? "You don't have permission to save this course." : (e?.message || "Couldn't save.") });
       return null;
     }
+    saving.current = false;
+    if (g !== gen.current) { again.current = false; return null; }   // reloaded meanwhile: the reload's state wins
+    const wasNew = !cur.draftExists;
+    const after = { ...m.current, head: { ...m.current.head, rev }, draftExists: true };
+    commit(after);
+    const stillDirty = isDirty();
+    setSave({ state: stillDirty ? "pending" : "saved", message: "" });
+    // A failing first-save callback must not turn a SUCCESSFUL save into a reported failure.
+    if (wasNew && onFirst.current) { try { onFirst.current(); } catch { /* the save itself succeeded */ } }
+    if (images.current.size) { const cands = [...images.current]; images.current.clear(); cleanupDraftImages(cid, cands, () => m.current).catch(() => {}); }
+    if (remoteRev.current > rev) setSave({ state: "conflict", message: "Someone else saved changes to this course while you were editing." });
+    if (again.current || stillDirty) { again.current = false; timer.current = setTimeout(() => flush(), 150); }
+    return rev;
   }, [cid]);   // stable: `me` is read through a ref, so a new profile object never re-creates flush
   const schedule = () => { setSave((s) => (s.state === "conflict" || (s.state === "offline" && !isOnline()) ? s : { state: "pending", message: "" })); clearTimeout(timer.current); timer.current = setTimeout(() => { if (isOnline()) flush(); else setSave((s) => (s.state === "conflict" ? s : { state: "offline", message: "" })); }, SAVE_DELAY); };
 
@@ -132,24 +145,25 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
   // Leaving the screen with unsaved work: one last save attempt — on UNMOUNT only
   // (not whenever flush's dependencies change, which could loop while failing).
   const flushRef = useRef(flush); flushRef.current = flush;
-  useEffect(() => () => { if (dirty.current.course || dirty.current.lessons.size || dirty.current.deleted.size) flushRef.current(); }, []);
+  // A save still in flight at unmount re-runs afterwards if anything is still dirty.
+  useEffect(() => () => { if (saving.current) again.current = true; else if (isDirty()) flushRef.current(); }, []);
 
   const api = useMemo(() => ({
     updateCourse: (patch) => { commit({ ...m.current, course: { ...m.current.course, ...patch } }); dirty.current.course = true; schedule(); },
     updateLesson: (id, patch) => { commit({ ...m.current, lessons: { ...m.current.lessons, [id]: { ...m.current.lessons[id], ...patch } } }); dirty.current.lessons.add(id); dirty.current.course = true; schedule(); },
-    addLesson: (id, lesson, modules) => { commit({ ...m.current, course: { ...m.current.course, modules }, lessons: { ...m.current.lessons, [id]: { createdAtMs: Date.now(), ...lesson } } }); dirty.current.lessons.add(id); dirty.current.deleted.delete(id); dirty.current.course = true; schedule(); },
-    deleteLesson: (id, modules) => { const lessons = { ...m.current.lessons }; const gone = lessons[id]; delete lessons[id]; commit({ ...m.current, course: { ...m.current.course, modules }, lessons }); dirty.current.lessons.delete(id); dirty.current.deleted.add(id); dirty.current.course = true; if (gone?.thumb?.path) images.current.add(gone.thumb.path); schedule(); },
+    // A restored lesson (Undo) takes its image back off the clean-up list.
+    addLesson: (id, lesson, modules) => { commit({ ...m.current, course: { ...m.current.course, modules }, lessons: { ...m.current.lessons, [id]: { createdAtMs: Date.now(), ...lesson } } }); dirty.current.lessons.add(id); dirty.current.course = true; if (lesson?.thumb?.path) images.current.delete(lesson.thumb.path); schedule(); },
+    deleteLesson: (id, modules) => { const lessons = { ...m.current.lessons }; const gone = lessons[id]; delete lessons[id]; commit({ ...m.current, course: { ...m.current.course, modules }, lessons }); dirty.current.lessons.add(id); dirty.current.course = true; if (gone?.thumb?.path) images.current.add(gone.thumb.path); schedule(); },
     setModules: (modules) => { commit({ ...m.current, course: { ...m.current.course, modules } }); dirty.current.course = true; schedule(); },
     imageReplaced: (path) => { if (path) images.current.add(path); },
     flushNow: () => flush(),
     getModel: () => m.current,
     /* Anything typed that the server hasn't confirmed yet (used before a reload). */
-    hasUnsaved: () => saving.current || dirty.current.course || dirty.current.lessons.size > 0 || dirty.current.deleted.size > 0,
+    hasUnsaved: () => saving.current || isDirty(),
     /* Wait for in-flight saves, then save everything still dirty. Resolves to
        the saved rev, or throws with the reason (used before Publish/Preview). */
     settle: async ({ force = false } = {}) => {
       for (let i = 0; i < 100 && saving.current; i++) await new Promise((r) => setTimeout(r, 100));
-      const isDirty = () => dirty.current.course || dirty.current.lessons.size || dirty.current.deleted.size;
       for (let i = 0; i < 3 && (isDirty() || (force && !m.current.draftExists)); i++) {
         const r = await flush({ force });
         if (r == null && !saving.current) break;
@@ -161,12 +175,11 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
     /* Re-read only the published side + head after a publish (no skeleton flash). */
     refreshLive: async () => {
       const r = await loadCourseWorkspace(cid);
-      commit({ ...m.current, head: { ...m.current.head, ...r.head }, liveCourse: r.liveCourse, liveLessons: r.liveLessons, draftExists: r.draftExists || m.current.draftExists });
+      commit({ ...m.current, head: mergeHead(m.current.head, r.head), liveCourse: r.liveCourse, liveLessons: r.liveLessons, draftExists: r.draftExists || m.current.draftExists });
     },
     ensureSaved: async () => { if (!m.current.draftExists) await flush({ force: true }); if (!m.current.draftExists) throw new Error("Couldn't create the draft yet. Check your connection and try again."); return { courseId: cid }; },
     reloadFromServer: () => load(),
     overwriteRemote: async () => { const r = Number(head.data?.rev || 0); commit({ ...m.current, head: { ...m.current.head, rev: r } }); dirty.current.writeAll = true; dirty.current.course = true; setSave({ state: "pending", message: "" }); await flush(); },
-    afterPublish: (rev, liveCourse, liveLessons) => commit({ ...m.current, head: { rev, publishedRev: rev }, liveCourse, liveLessons }),
     /* Publishing bumps the draft's rev too. Run it as OUR write so the
        "changed elsewhere" watcher doesn't mistake it for another editor. */
     runPublish: async (fn) => {
@@ -179,6 +192,8 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
       } finally {
         saving.current = false;
         if (remoteRev.current > Number(m.current.head.rev || 0)) setSave({ state: "conflict", message: "Someone else saved changes to this course while you were editing." });
+        // Edits typed while publishing were held back (flush deferred them): save them now.
+        else if (again.current || isDirty()) { again.current = false; schedule(); }
       }
     },
   }), [flush, load, head.data?.rev]); // eslint-disable-line react-hooks/exhaustive-deps

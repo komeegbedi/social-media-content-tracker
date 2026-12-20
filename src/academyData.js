@@ -28,7 +28,7 @@ import { runCourseDeletion, pathsReferencingCourse } from "./academyDeletion.js"
 import { courseRow } from "./academyCategoryDeletion.js";
 import { GUIDE_CONTENT_FIELDS, guideDraftFromLive, guidePublishIssues, guideRow } from "./academyGuides.js";
 import { orderCourses } from "./academyOrder.js";
-import { draftFromLive, buildPublishPlan, imagePathsOf, deletableAfterDraftSave, normalizeOutline, ownedByCourse } from "./academyDrafts.js";
+import { draftFromLive, buildPublishPlan, imagePathsOf, deletableAfterDraftSave, normalizeOutline, ownedByCourse, planDraftLessonWrites } from "./academyDrafts.js";
 
 const PURPOSE_DOC = "purposeVideo";
 
@@ -1130,9 +1130,12 @@ export async function saveCourseDraft(me, cid, { course, lessons, dirtyLessonIds
     const data = { ...shapeDraftCourse(course), rev, publishedRev: snap.exists() ? Number(snap.data().publishedRev || 0) : 0, updatedAt: serverTimestamp(), updatedBy: me.id };
     if (snap.exists()) tx.update(draftRef(cid), data);
     else tx.set(draftRef(cid), { ...data, createdAt: serverTimestamp(), createdBy: me.id });
-    const ids = writeAll || !snap.exists() ? Object.keys(lessons) : dirtyLessonIds;
-    for (const id of ids) if (lessons[id]) tx.set(doc(db, `courseDrafts/${cid}/lessons/${id}`), { ...shapeDraftLesson(lessons[id]), updatedAt: serverTimestamp() });
-    for (const id of deletedLessonIds) tx.delete(doc(db, `courseDrafts/${cid}/lessons/${id}`));
+    // One operation per lesson doc, chosen by the model being saved (planDraftLessonWrites):
+    // even if a caller lists an id as both changed and deleted, a lesson the model still
+    // has is written, never deleted.
+    const plan = planDraftLessonWrites(lessons, [...dirtyLessonIds, ...deletedLessonIds], { writeAll: writeAll || !snap.exists() });
+    for (const id of plan.upserts) tx.set(doc(db, `courseDrafts/${cid}/lessons/${id}`), { ...shapeDraftLesson(lessons[id]), updatedAt: serverTimestamp() });
+    for (const id of plan.deletes) tx.delete(doc(db, `courseDrafts/${cid}/lessons/${id}`));
     return rev;
   });
 }
@@ -1141,14 +1144,21 @@ export async function saveCourseDraft(me, cid, { course, lessons, dirtyLessonIds
    draft and the published course — plus the editor's in-memory draft, so a
    publish from another tab (or a stale cache) can never cause an image the
    learners still see to be deleted. */
-export async function cleanupDraftImages(cid, candidates, { course, lessons }) {
+/* `local` is the editor's model, or a function returning its CURRENT model: it is read
+   after the server reads and again before each delete, so an image brought back meanwhile
+   (e.g. Undo of a lesson removal) is never deleted. */
+export async function cleanupDraftImages(cid, candidates, local) {
   if (!cid || !candidates || !candidates.length) return [];
+  const current = () => { const m = typeof local === "function" ? local() : local; return imagePathsOf(m?.course, m?.lessons); };
   const ws = await loadCourseWorkspace(cid);                 // throws → nothing is deleted
-  const draftPaths = new Set([...imagePathsOf(course, lessons), ...(ws.draftExists ? imagePathsOf(ws.course, ws.lessons) : [])]);
+  const draftPaths = new Set([...current(), ...(ws.draftExists ? imagePathsOf(ws.course, ws.lessons) : [])]);
   const livePaths = imagePathsOf(ws.liveCourse, Object.fromEntries((ws.liveLessons || []).map((l) => [l.id, l])));
   const paths = await safeToDeleteFor(cid, deletableAfterDraftSave(candidates, { draftPaths, livePaths }, cid));
   const failed = [];
-  for (const p of paths) { try { await deleteImage(p); } catch (e) { if (e?.code !== "storage/object-not-found") failed.push(p); } }
+  for (const p of paths) {
+    if (current().has(p)) continue;                          // referenced again meanwhile
+    try { await deleteImage(p); } catch (e) { if (e?.code !== "storage/object-not-found") failed.push(p); }
+  }
   return failed;
 }
 

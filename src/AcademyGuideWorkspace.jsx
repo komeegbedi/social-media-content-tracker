@@ -21,7 +21,8 @@ import { Crumbs, Flash, Readiness, useWorkspaceLeaveGuard, useTaxonomy } from ".
 import { learnManagePath, learnGuidePath, learnCategoryPath, learnPreviewGuidePath } from "./nav.js";
 import { parseVideoLink, videoFromRecord, videoRecord } from "./academyVideo.js";
 import { categoryIn, isAcademyAdmin, normalizeCategory } from "./academyProgress.js";
-import { formatClock } from "./academyDrafts.js";
+import { formatClock, mergeHead } from "./academyDrafts.js";
+import { runPublishPhases } from "./academyPublishFlow.js";
 import { guidePublishIssues, guideKind, GUIDE_KIND_LABEL } from "./academyGuides.js";
 import { useOnline, requireOnline, isOfflineError } from "./useOnline.js";
 import { useUploadsInFlight, uploadsInFlight, waitForUploads } from "./academyUploads.js";
@@ -38,6 +39,7 @@ function useGuideDraft(gid, me, { blank, onFirstSave }) {
   const [model, setModel] = useState(null);
   const [save, setSave] = useState({ state: "idle" });
   const m = useRef(null), timer = useRef(0), inflight = useRef(null), dirty = useRef(false), replaced = useRef(new Set());
+  const publishing = useRef(false);                         // a publish transaction is running
   const online = useOnline();
   const commit = (next) => { m.current = next; setModel(next); };
   const load = useCallback(async () => {
@@ -59,6 +61,9 @@ function useGuideDraft(gid, me, { blank, onFirstSave }) {
     clearTimeout(timer.current); timer.current = 0;
     if (inflight.current) await inflight.current.catch(() => {});
     if (!dirty.current) return m.current?.head.rev;
+    // Publishing raises the draft's rev too: an autosave racing it would conflict. Edits
+    // typed meanwhile stay dirty and are saved when the publish finishes (runPublish).
+    if (publishing.current) return m.current?.head.rev;
     if (typeof navigator !== "undefined" && navigator.onLine === false) { setSave({ state: "offline" }); throw Object.assign(new Error("offline"), { code: "offline" }); }
     dirty.current = false; setSave({ state: "saving" });
     const p = saveGuideDraft(me, gid, m.current.guide, m.current.head.rev).then((rev) => {
@@ -97,7 +102,23 @@ function useGuideDraft(gid, me, { blank, onFirstSave }) {
     ensureSaved: async () => { if (!m.current.draftExists) { dirty.current = true; await flushNow(); } if (!m.current.draftExists) throw new Error("Couldn't save the resource's draft yet, so the image wasn't uploaded. Check your connection and try again."); return { guideId: gid }; },
     imageReplaced: (p) => { if (p) replaced.current.add(p); },
     overwriteRemote: async () => { const w = await loadGuideWorkspace(gid); commit({ ...m.current, head: w.head, draftExists: w.draftExists }); dirty.current = true; return flushNow(); },
-    refreshLive: async () => { const w = await loadGuideWorkspace(gid); commit({ ...m.current, live: w.live, head: w.head, draftExists: w.draftExists }); },
+    // The head only moves forward (mergeHead): a read that started before our own later save
+    // committed must not make the next save look like a conflict.
+    refreshLive: async () => { const w = await loadGuideWorkspace(gid); commit({ ...m.current, live: w.live, head: mergeHead(m.current.head, w.head), draftExists: w.draftExists || m.current.draftExists }); },
+    /* Publishing bumps the draft's rev: record the CONFIRMED result as our own head straight
+       away (not via a later refresh, which can fail), and hold autosaves until it's done. */
+    runPublish: async (fn) => {
+      if (inflight.current) await inflight.current.catch(() => {});
+      publishing.current = true;
+      try {
+        const res = await fn();
+        commit({ ...m.current, head: mergeHead(m.current.head, { rev: res.rev, publishedRev: res.rev }), draftExists: true });
+        return res;
+      } finally {
+        publishing.current = false;
+        if (dirty.current) { clearTimeout(timer.current); timer.current = setTimeout(() => flushRef.current().catch(() => {}), 150); }
+      }
+    },
     markDiscarded: () => { dirty.current = false; clearTimeout(timer.current); },
   };
 }
@@ -129,6 +150,7 @@ export function GuideWorkspace({ me, id: routeId, categoryParam = "", pathCtx = 
   const [attempted, setAttempted] = useState(false);
   const [readyOpen, setReadyOpen] = useState(false);
   const [publish, setPublish] = useState({ state: "idle" });
+  const [refresh, setRefresh] = useState(null);             // { state:"error"|"busy" } — status refresh failed
   const [dialog, setDialog] = useState(null);
   const [refs, setRefs] = useState(null);
   const autoTitle = useRef(null);
@@ -191,17 +213,33 @@ export function GuideWorkspace({ me, id: routeId, categoryParam = "", pathCtx = 
       // a resource from before drafts existed (unpublished/archived, never edited
       // here) has no draft yet: create it from the record, unchanged, then publish it
       if (!store.getModel().draftExists) await store.ensureSaved();
-      const rev = await store.settle();
-      const res = await publishGuideDraft(me, gid, rev);
-      await store.refreshLive();
-      setAttempted(false);
-      setPublish({ state: "done", first: res.firstPublish, already: res.already });
+      // Phases (src/academyPublishFlow.js): the confirmed result is recorded and shown before
+      // the refresh, and a refresh failure is never reported as "Not published".
+      const out = await runPublishPhases({
+        prepare: () => store.settle(),
+        publish: (rev) => store.runPublish(() => publishGuideDraft(me, gid, rev)),
+        onPublished: (res) => { setAttempted(false); setPublish({ state: "done", first: res.firstPublish, already: res.already }); },
+        refresh: () => store.refreshLive(),
+      });
+      if (out.ok) { if (out.refreshError) setRefresh({ state: "error" }); return; }
+      throw out.error;
     } catch (e) {
       if (e?.code === "conflict") store.reload();
-      setPublish({ state: "error", message: e?.code === "conflict" ? "Someone else changed this resource just now. We've loaded their version. Check it, then publish again."
-        : isOfflineError(e) ? "Couldn't connect, so nothing was published. Check your connection and try again. Trying again won't publish twice."
+      setPublish({ state: "error", kind: isOfflineError(e) ? "network" : e?.code === "conflict" ? "conflict" : "error", message: e?.code === "conflict" ? "Someone else changed this resource just now. We've loaded their version. Check it, then publish again."
+        : isOfflineError(e) ? "The connection dropped, so we couldn't confirm the publish. Check your connection and try again — trying again won't publish twice."
         : e?.message || "Couldn't publish." });
     } finally { publishing.current = false; }
+  };
+  // Re-read the published side only (never publish again).
+  const retryRefresh = async () => {
+    setRefresh({ state: "busy" });
+    try { await store.refreshLive(); setRefresh(null); } catch { setRefresh({ state: "error" }); }
+  };
+  // Status changes (unpublish / archive / restore): the change itself is what can fail; a
+  // refresh failure afterwards is reported separately and never as a failed change.
+  const changeStatus = async (status) => {
+    await setGuideStatus(me, gid, status);
+    try { await store.refreshLive(); setRefresh(null); } catch { setRefresh({ state: "error" }); }
   };
   const busySaving = ["pending", "saving"].includes(save.state);
   const markTouched = (e) => { const id = e.target && e.target.id; if (id && !touched.has(id)) setTouched((t) => new Set(t).add(id)); };
@@ -237,7 +275,7 @@ export function GuideWorkspace({ me, id: routeId, categoryParam = "", pathCtx = 
                 {liveStatus === "published" && <button type="button" role="menuitem" className="ac-menuitem" onClick={() => { close(); R.navigate(learnGuidePath(gid)); }}><EyeIcon className="hi hi-sm" aria-hidden="true" /><span><b>View published version</b></span></button>}
                 {liveStatus === "published" && <button type="button" role="menuitem" className="ac-menuitem" onClick={() => { close({ refocus: true }); setDialog("unpublish"); }}><EyeSlashIcon className="hi hi-sm" aria-hidden="true" /><span><b>Unpublish…</b><span className="ac-cardsub">Learners stop seeing it. Reviews and discussion are kept.</span></span></button>}
                 {liveStatus !== "never" && liveStatus !== "archived" && <button type="button" role="menuitem" className="ac-menuitem" onClick={() => { close({ refocus: true }); setDialog("archive"); }}><ArchiveBoxIcon className="hi hi-sm" aria-hidden="true" /><span><b>Archive…</b><span className="ac-cardsub">Hidden and kept for later</span></span></button>}
-                {liveStatus === "archived" && <button type="button" role="menuitem" className="ac-menuitem" onClick={async () => { close({ refocus: true }); await setGuideStatus(me, gid, "draft"); store.refreshLive(); }}><ArrowUturnLeftIcon className="hi hi-sm" aria-hidden="true" /><span><b>Restore to draft</b><span className="ac-cardsub">Still hidden until you publish</span></span></button>}
+                {liveStatus === "archived" && <button type="button" role="menuitem" className="ac-menuitem" onClick={async () => { close({ refocus: true }); try { await changeStatus("draft"); } catch (e) { setPublish({ state: "error", kind: "status", message: isOfflineError(e) ? "Couldn't connect, so it wasn't restored. Check your connection and try again." : (e?.message || "Couldn't restore it to a draft.") }); } }}><ArrowUturnLeftIcon className="hi hi-sm" aria-hidden="true" /><span><b>Restore to draft</b><span className="ac-cardsub">Still hidden until you publish</span></span></button>}
                 {changes && <button type="button" role="menuitem" className="ac-menuitem" onClick={() => { close({ refocus: true }); setDialog("discard"); }}><ArrowPathIcon className="hi hi-sm" aria-hidden="true" /><span><b>Discard unpublished changes…</b><span className="ac-cardsub">Go back to the published version</span></span></button>}
                 {(model.draftExists || live) && <>
                   <div role="separator" className="ac-menusep" />
@@ -258,8 +296,14 @@ export function GuideWorkspace({ me, id: routeId, categoryParam = "", pathCtx = 
             <span className="ac-wsnoteacts"><AppLink className="sb-btn ghost compact" to={learnGuidePath(gid)} navigate={R.navigate}>View resource</AppLink><button type="button" className="sb-btn quiet compact ac-wsnotedismiss" onClick={() => setPublish({ state: "idle" })}>Dismiss</button></span>
           </div>
         )}
+        {refresh && (
+          <div className="ac-wsnote ac-note-info" role="status"><ArrowPathIcon className="hi hi-sm" aria-hidden="true" />
+            <span>Saved. This page couldn't load the updated status{refresh.state === "busy" ? "…" : " — check your connection, then refresh it."}</span>
+            <span className="ac-wsnoteacts"><BusyButton className="sb-btn ghost compact" busy={refresh.state === "busy"} busyLabel="Refreshing…" actionLabel="Refresh status" onClick={retryRefresh}>Refresh status</BusyButton></span>
+          </div>
+        )}
         {publish.state === "error" && (
-          <div className="ac-wsnote ac-note-err" role="alert"><ExclamationTriangleIcon className="hi hi-sm" aria-hidden="true" /><span><b>Not published.</b> {publish.message}</span>
+          <div className="ac-wsnote ac-note-err" role="alert"><ExclamationTriangleIcon className="hi hi-sm" aria-hidden="true" /><span>{publish.kind !== "status" && <b>{publish.kind === "network" ? "Not confirmed." : "Not published."}</b>} {publish.message}</span>
             <span className="ac-wsnoteacts"><button type="button" className="sb-btn quiet compact ac-wsnotedismiss" onClick={() => setPublish({ state: "idle" })}>Dismiss</button></span></div>
         )}
       </header>
@@ -298,8 +342,9 @@ export function GuideWorkspace({ me, id: routeId, categoryParam = "", pathCtx = 
         </main>
       </PublishCheckCtx.Provider>
       {leaveGuard.dialog}
-      {dialog === "unpublish" && <ConfirmDialog title={`Unpublish “${title}”?`} tone="warning" danger={false} confirmLabel="Unpublish" body="Learners stop seeing this resource straight away. Their reviews and the discussion are kept, and you can publish it again at any time." onConfirm={async () => { requireOnline(); await setGuideStatus(me, gid, "draft"); await store.refreshLive(); }} onClose={() => setDialog(null)} />}
-      {dialog === "archive" && <ConfirmDialog title={`Archive “${title}”?`} tone="warning" danger={false} confirmLabel="Archive" body="Learners stop seeing this resource. It's kept, with its reviews and discussion. Restore it to a draft to publish it again." onConfirm={async () => { requireOnline(); await setGuideStatus(me, gid, "archived"); await store.refreshLive(); }} onClose={() => setDialog(null)} />}
+      {leaveGuard.status}
+      {dialog === "unpublish" && <ConfirmDialog title={`Unpublish “${title}”?`} tone="warning" danger={false} confirmLabel="Unpublish" body="Learners stop seeing this resource straight away. Their reviews and the discussion are kept, and you can publish it again at any time." onConfirm={async () => { requireOnline(); await changeStatus("draft"); }} onClose={() => setDialog(null)} />}
+      {dialog === "archive" && <ConfirmDialog title={`Archive “${title}”?`} tone="warning" danger={false} confirmLabel="Archive" body="Learners stop seeing this resource. It's kept, with its reviews and discussion. Restore it to a draft to publish it again." onConfirm={async () => { requireOnline(); await changeStatus("archived"); }} onClose={() => setDialog(null)} />}
       {dialog === "discard" && <ConfirmDialog title="Discard your unpublished changes?" tone="warning" danger={false} confirmLabel="Discard changes" body={`Your saved changes to “${title}” are removed and the editor goes back to the published version. Learners aren't affected, and reviews and discussion are kept.`}
         onConfirm={async () => { requireOnline(); store.markDiscarded(); await discardGuideDraft(gid); setUrl(null); await store.reload(); }} onClose={() => setDialog(null)} />}
       {dialog === "keepmine" && <ConfirmDialog title="Replace their changes with yours?" tone="warning" danger={false} confirmLabel="Replace with my version" body="Someone else saved this resource while you were editing. Keeping your version overwrites the changes they made." onConfirm={async () => { await store.overwriteRemote(); }} onClose={() => setDialog(null)} />}

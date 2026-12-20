@@ -870,10 +870,10 @@ export function useUnsavedGuard(isDirty, onClose) {
 /* Router-aware unsaved guard for URL-backed editors (the content editor).
    Closing is a NAVIGATION, so ONE guard covers every path out — the ✕, scrim,
    drag, Cancel, AND Android/browser Back — while dirty. The pending-navigation
-   model (useDirtyNavGuard) captures the intended destination and completes it
-   itself after Discard, so a confirmed Back completes in ONE press (it does not
-   depend on blocker.proceed(), which can't replay a blocked POP). This renders
-   the confirm dialog; the hook owns the history mechanics. */
+   model (useDirtyNavGuard) holds the navigation and, after Discard, completes it
+   exactly as requested (blocker.proceed() replays a held Back/Forward by its real
+   distance), so a confirmed Back completes in ONE press. This renders the confirm
+   dialog; the hook owns the history mechanics. */
 function useUnsavedRouteGuard(isDirty) {
   const { blocked, discard, keep } = useDirtyNavGuard(isDirty);
   const leaveGuard = blocked ? (

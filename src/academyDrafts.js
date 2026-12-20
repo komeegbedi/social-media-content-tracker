@@ -69,6 +69,29 @@ export function normalizeOutline(course, lessons) {
 
 export const hasUnpublishedChanges = (head) => !!head && Number(head.rev || 0) > Number(head.publishedRev || 0);
 
+/* Which draft lesson docs a save writes. The editor records only WHICH lessons were
+   touched; whether each is written or deleted is decided from the model being saved:
+   present → upsert, absent → delete. So a lesson removed and then restored (Undo) while a
+   save was in flight is written, never deleted, and no doc gets two operations in one
+   transaction (a set followed by a delete would leave it deleted). */
+export function planDraftLessonWrites(lessons, touchedIds, { writeAll = false } = {}) {
+  const have = lessons || {};
+  const touched = [...new Set(touchedIds || [])].filter(Boolean);
+  const upserts = writeAll ? Object.keys(have) : touched.filter((id) => have[id]);
+  const deletes = touched.filter((id) => !have[id]);
+  return { upserts, deletes };
+}
+
+/* The draft head only ever moves forward: a refresh that read the server before our own
+   later save committed must not move rev/publishedRev back (the next save would then
+   look like a conflict). */
+export function mergeHead(local, server) {
+  const l = local || {}, s = server || {};
+  return { ...l, ...s,
+    rev: Math.max(Number(l.rev || 0), Number(s.rev || 0)),
+    publishedRev: Math.max(Number(l.publishedRev || 0), Number(s.publishedRev || 0)) };
+}
+
 /* Image references (app-owned uploads) — used so clean-up never deletes an
    image still referenced by EITHER the draft or the published version. */
 export function imagePathsOf(course, lessons) {
