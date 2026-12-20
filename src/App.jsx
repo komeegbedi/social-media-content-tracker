@@ -1877,9 +1877,14 @@ function Board({ profile, isAdmin }) {
   // reversible — there is no restore callable and email/prefs are stripped.
   const removeUserWithTasks = async (user, { mode, target } = {}) => {
     const call = (p) => callFunction("removeUser", p);
+    let res = null;
     await withFeedback(
-      call({ targetUid: user.id, policy: { mode: mode || "unassign", reassignToUid: mode === "reassign" ? target : undefined } }),
+      call({ targetUid: user.id, policy: { mode: mode || "unassign", reassignToUid: mode === "reassign" ? target : undefined } }).then((r) => { res = r; }),
       "Removed from team", "Removing from team…");
+    // The chosen person could no longer take the work by the time it was moved
+    // (server re-check): their tasks were left needing an owner instead.
+    const fallback = res && res.data && res.data.reassignFallback;
+    if (fallback) flashBanner(`Removed from team. Their tasks were left unassigned: ${fallback.replace(/\.$/, "")}.`, "err");
   };
 
   /* ---- bulk-assign imported "Pending" tasks to a newly-matched user ---- */

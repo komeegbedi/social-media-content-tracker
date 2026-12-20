@@ -239,9 +239,13 @@ async function deliverToUser(ref, user, { senders = DEFAULT_SENDERS, execId = ra
     taskId: n.taskId, eventId: n.eventOccurrenceId, notificationId: ref.id,
     whenText: n.whenText || "", priority: n.priority || policyFor(n.type).priority,
   };
-  // Channel-level prefs are re-checked at delivery time (the user may have toggled
-  // a channel off after the doc was created) → a terminal skip, no external call.
+  // Eligibility and prefs are re-checked at delivery time — a retry may run long
+  // after the doc was created, and since then the account may have been disabled or
+  // removed, lost the capability this type is for (e.g. became QA), or opted out of
+  // the type or channel → a terminal skip, no external call.
   const preSkip = (ch) => {
+    if (!recipientEligible(n.type, user)) return "ineligible";
+    if (isControllableType(n.type) && !prefsAllow(user, n.type)) return "type-off";
     if (ch === "push" && !pushAllow(user)) return "push-off";
     if (ch === "email" && !emailAllow(user)) return "email-off";
     if (ch === "email" && !isActive(user)) return "inactive";
@@ -351,16 +355,42 @@ async function notifyUsers(recipients, { type, title, body, taskId, eventOccurre
 }
 
 /* ---- recipient resolution (role tags → users) ---- */
-function resolveTaskRecipients(roleTags, task, users, byName) {
+/* Reminder recipients for a task's role tags. "owner" and "crew" follow the
+   task's assignment IDENTITY (functions/assignmentIdentity.js — the same rules
+   as Firestore's isTaskAssignee), never a display-name lookup:
+     • uid identity (assigneeUids present, even [], or ownerUid / support uids):
+       owner = ownerUid when it's in the authorized set; crew = the rest of the
+       authorized set. A rename or a duplicate name can't redirect a reminder.
+     • genuinely legacy (no uid identity): owner = the owner NAME only when it
+       uniquely matches one production-eligible user; name-only crew aren't
+       authorized by Firestore, so they're skipped (logged).
+   `ctx`: { byUid, nameIndex } (nameIndex from indexUsersByName). Recipient
+   eligibility (active, approved, capability) is applied again by notifyUsers. */
+function resolveTaskRecipients(roleTags, task, users, ctx = {}) {
+  const { assigneeUidsFromTask, hasUidIdentity, indexUsersByName, resolveLegacyName } = require("./assignmentIdentity");
   const tags = roleTags && roleTags.length ? roleTags : ["owner"];
+  const t = task || {};
+  const byUid = ctx.byUid || Object.fromEntries((users || []).map((u) => [u.uid, u]));
   const uids = new Set();
+  let ownerUids = [], crewUids = [];
+  if (hasUidIdentity(t)) {
+    const authorized = assigneeUidsFromTask(t);
+    ownerUids = t.ownerUid && authorized.includes(t.ownerUid) ? [t.ownerUid] : [];
+    crewUids = authorized.filter((uid) => uid !== t.ownerUid);
+  } else {
+    const r = resolveLegacyName(t.owner, ctx.nameIndex || indexUsersByName(users));
+    if (r.uid) ownerUids = [r.uid];
+    else if (r.reason !== "empty") logger.warn("reminder: legacy owner name unresolved — not reminded", { taskId: ctx.taskId || null, reason: r.reason });
+    if (tags.includes("crew") && (t.support || []).some((s) => s && (typeof s === "string" ? s : s.name)))
+      logger.warn("reminder: legacy name-only crew not authorized — not reminded (needs a UID backfill)", { taskId: ctx.taskId || null });
+  }
   for (const tag of tags) {
-    if (tag === "owner") { const u = byName[task.owner]; if (u) uids.add(u.uid); }
-    else if (tag === "crew") (task.support || []).forEach((s) => { const u = byName[s.name]; if (u) uids.add(u.uid); });
+    if (tag === "owner") ownerUids.forEach((uid) => uids.add(uid));
+    else if (tag === "crew") crewUids.forEach((uid) => uids.add(uid));
     else if (tag === "lead") users.filter((u) => u.lead).forEach((u) => uids.add(u.uid));
     else if (tag === "admins") users.filter((u) => u.role === "admin").forEach((u) => uids.add(u.uid));
   }
-  return [...uids];
+  return [...uids].filter((uid) => byUid[uid]);
 }
 
 const CREW_LABEL = { shoot: "shooter", edit: "editor", coordinate: "coordinator", design: "designer", shadow: "shadow" };

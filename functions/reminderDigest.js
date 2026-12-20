@@ -13,7 +13,8 @@
    one) idempotently — sendDigestEmail is keyed by `reminderdigest_{uid}_{day}`
    and the emailDeliveries ledger, so it can never send twice.
    =================================================================== */
-const { db, FieldValue } = require("./lib");
+const { db, FieldValue, prefsAllow, emailAllow } = require("./lib");
+const { recipientEligible } = require("./notificationPolicy");
 
 const digestId = (uid, day) => `${uid}_${day}`;
 
@@ -39,6 +40,17 @@ async function enqueueDigestItem(uid, day, item) {
   }, { merge: true });
 }
 
+// The digest rows whose task hasn't been trashed or Posted since (one read for all
+// of them). A task doc that's missing — clients never hard-delete tasks — is kept.
+async function activeItems(items) {
+  if (!items.length) return [];
+  const snaps = await db.getAll(...items.map((it) => db.doc(`tasks/${it.taskId}`)));
+  return items.filter((_, i) => {
+    const t = snaps[i].exists ? snaps[i].data() : null;
+    return !t || (!t.deletedAt && t.status !== "Posted");
+  });
+}
+
 // Send every pending digest idempotently. Terminal outcomes mark the digest done;
 // retryable ones (temporary / uncertain) are left pending for the next run.
 // `send` is injected in tests; defaults to the real sendDigestEmail.
@@ -50,8 +62,15 @@ async function flushDigests({ byUid, send } = {}) {
     const d = doc.data();
     const user = byUid[d.uid];
     if (!user) { await doc.ref.update({ status: "sent", note: "orphan-recipient" }); continue; }
-    const items = dedupeDigestItems(d.items);
-    if (!items.length) { await doc.ref.update({ status: "sent" }); continue; }
+    // Re-checked at SEND time (a digest from a crashed run can be flushed much
+    // later): the recipient must still be eligible for reminders and have email and
+    // reminders on, and tasks trashed or Posted since are left out. Nothing left →
+    // no email.
+    const why = !recipientEligible("reminder", user) ? "ineligible-recipient"
+      : !emailAllow(user) ? "email-off" : !prefsAllow(user, "reminder") ? "type-off" : null;
+    if (why) { await doc.ref.update({ status: "skipped", note: why }); continue; }
+    const items = await activeItems(dedupeDigestItems(d.items));
+    if (!items.length) { await doc.ref.update({ status: "skipped", note: "no-active-items" }); continue; }
     const r = await sendFn({ user, items, notificationId: d.notificationId });
     const terminal = ["sent", "already-sent", "skipped", "suppressed"].includes(r && r.status)
       || (r && r.status === "failed" && r.permanent);

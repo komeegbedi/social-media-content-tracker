@@ -114,3 +114,81 @@ test("removeUserCore reassigns active work end-to-end via the saga", async () =>
   assert.equal((await get("done")).owner, GONE);            // posted history kept
   assert.equal((await db.doc("users/gone").get()).data().status, "removed");
 });
+
+/* ---- Finding 4.4: the target is re-checked when the tasks are actually moved ---- */
+test("4.4: a removal requested with a QA target is refused before anything happens", async () => {
+  await db.collection("users").doc("adm").set({ role: "admin", status: "approved", name: "Ada Admin" });
+  await db.collection("users").doc("adm2").set({ role: "admin", status: "approved", name: "Al Admin" });
+  await db.collection("users").doc("gone").set({ role: "member", status: "approved", name: GONE });
+  await db.collection("users").doc("qa").set({ status: "approved", name: "Quinn", qa: true });
+  await seedOwned(2, "q");
+  await assert.rejects(
+    removeUserCore({ database: db, callerUid: "adm", targetUid: "gone", policy: { mode: "reassign", reassignToUid: "qa" }, deps: { disableAuthUser: async () => {} } }),
+    (e) => e.code === "failed-precondition");
+  assert.equal((await db.doc("users/gone").get()).data().disabled, undefined, "nothing was done");
+  assert.equal((await get("q0000")).owner, GONE);
+});
+
+test("4.4: a target who became ineligible before the detach phase → tasks left unassigned, reported, consistently across a resume", async () => {
+  await db.collection("users").doc("adm").set({ role: "admin", status: "approved", name: "Ada Admin" });
+  await db.collection("users").doc("adm2").set({ role: "admin", status: "approved", name: "Al Admin" });
+  await db.collection("users").doc("gone").set({ role: "member", status: "approved", name: GONE });
+  await db.collection("users").doc("heir").set({ role: "member", status: "approved", name: "Heir" });
+  await tasksCol().doc("u0001").set({ owner: GONE, ownerUid: "gone", assigneeUids: ["gone"], status: "In Progress", support: [] });
+  await tasksCol().doc("u0002").set({ owner: GONE, ownerUid: "gone", assigneeUids: ["gone"], status: "Planned", support: [] });
+  let crashed = false;
+  const hooks = { afterDisable: async () => {
+    if (crashed) return;
+    crashed = true;
+    await db.doc("users/heir").update({ qa: true });     // meanwhile: the target became a QA reviewer
+    throw new Error("crash after Auth disable");
+  } };
+  const deps = { disableAuthUser: async () => {}, hooks };
+  await assert.rejects(removeUserCore({ database: db, callerUid: "adm", targetUid: "gone", policy: { mode: "reassign", reassignToUid: "heir" }, deps }));
+  const r = await removeUserCore({ database: db, callerUid: "adm", targetUid: "gone", deps });   // the admin retries
+  assert.equal(r.phase, "done");
+  assert.match(r.reassignFallback, /QA reviewers/);
+  for (const id of ["u0001", "u0002"]) {
+    const t = await get(id);
+    assert.equal(t.owner, "Pending", id);
+    assert.equal(t.ownerUid, "", id);
+    assert.deepEqual(t.assigneeUids, [], `${id}: the QA user got no production access`);
+  }
+  const op = (await db.doc("adminOps/remove_gone").get()).data();
+  assert.equal(op.detachDecision.mode, "unassign");
+});
+
+test("4.4: an eligible target still receives the work (control)", async () => {
+  await db.collection("users").doc("adm").set({ role: "admin", status: "approved", name: "Ada Admin" });
+  await db.collection("users").doc("adm2").set({ role: "admin", status: "approved", name: "Al Admin" });
+  await db.collection("users").doc("gone").set({ role: "member", status: "approved", name: GONE });
+  await db.collection("users").doc("heir").set({ role: "member", status: "approved", name: "Heir" });
+  await tasksCol().doc("v0001").set({ owner: GONE, ownerUid: "gone", assigneeUids: ["gone"], status: "In Progress", support: [] });
+  const r = await removeUserCore({ database: db, callerUid: "adm", targetUid: "gone", policy: { mode: "reassign", reassignToUid: "heir" }, deps: { disableAuthUser: async () => {} } });
+  assert.equal(r.reassignFallback, undefined);
+  const t = await get("v0001");
+  assert.equal(t.owner, "Heir");
+  assert.deepEqual(t.assigneeUids, ["heir"]);
+});
+
+/* ---- Cross-cutting: an admin edit to a task while the removal is detaching it ---- */
+test("an assignment change made while the detach chunk is in flight is kept (the chunk is re-read)", async () => {
+  await tasksCol().doc("w0001").set({ owner: GONE, ownerUid: "gone", assigneeUids: ["gone"], status: "In Progress", support: [] });
+  await tasksCol().doc("w0002").set({ owner: "Other", ownerUid: "other", assigneeUids: ["other", "gone"], status: "In Progress", support: [{ name: GONE, uid: "gone" }] });
+  const opRef = db.collection("adminOps").doc("op-race");
+  await opRef.set({ phase: "tokens_cleared" });
+  let attempts = 0;
+  await detachTasks({
+    db, opRef, userName: GONE, mode: "unassign", resolvedTargetName: null, removedUid: "gone", resolvedTargetUid: null,
+    hooks: { beforeCommit: async (attempt) => {
+      attempts = attempt;
+      // first attempt only: an admin adds a crew member to w0002 after the chunk was read
+      if (attempt === 1) await tasksCol().doc("w0002").update({ support: [{ name: GONE, uid: "gone" }, { name: "New Crew", uid: "newcrew" }], assigneeUids: ["other", "gone", "newcrew"] });
+    } },
+  });
+  assert.equal(attempts, 2, "the chunk was refused once and re-read");
+  const t2 = await get("w0002");
+  assert.deepEqual(t2.support, [{ name: "New Crew", uid: "newcrew" }], "the admin's new crew member is kept; the removed user is gone");
+  assert.deepEqual(t2.assigneeUids.sort(), ["newcrew", "other"]);
+  assert.equal((await get("w0001")).owner, "Pending");
+});

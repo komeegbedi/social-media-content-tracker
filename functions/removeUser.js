@@ -51,8 +51,9 @@ async function removeUserCore({ database, callerUid, targetUid, policy, deps = {
     removedBy: callerUid, disableAuthUser: disable, hooks: deps.hooks || {},
   });
   if (existing.exists) {
-    if (existing.data().phase === "done") return { ok: true, opId: opRef.id, phase: "done", alreadyDone: true };
-    return { ok: true, opId: opRef.id, phase: await run() };
+    if (existing.data().phase === "done") return { ok: true, opId: opRef.id, phase: "done", alreadyDone: true, ...(await fallbackOf(opRef)) };
+    const phase = await run();
+    return { ok: true, opId: opRef.id, phase, ...(await fallbackOf(opRef)) };
   }
 
   // 3. Fresh removal → target checks + reassignment policy validation, then create
@@ -76,7 +77,14 @@ async function removeUserCore({ database, callerUid, targetUid, policy, deps = {
     policy: pol, resolvedTargetName: pv.resolvedTargetName, phase: "validating",
     createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
   });
-  return { ok: true, opId: opRef.id, phase: await run() };
+  const phase = await run();
+  return { ok: true, opId: opRef.id, phase, ...(await fallbackOf(opRef)) };
+}
+// When the reassignment target could no longer take the work at detach time, the
+// tasks were left unassigned instead — reported so the admin can follow up.
+async function fallbackOf(opRef) {
+  const op = (await opRef.get()).data() || {};
+  return op.reassignFallback ? { reassignFallback: op.reassignFallback } : {};
 }
 
 exports.removeUser = onCall({ memory: "256MiB", timeoutSeconds: 120 }, async (req) => {

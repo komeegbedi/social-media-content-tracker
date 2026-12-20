@@ -303,11 +303,16 @@ async function _deliver({ notificationId, to, type, priority, subject, html, tex
   return { status: "sent", providerMessageId: (data && data.id) || "", usageRecordError: sent.usageRecordError || null };
 }
 
+// Approved (or admin) AND not disabled — `disabled` is the kill switch: a disabled or
+// removed account never gets email even while its profile still says "approved"
+// (same rule as isActive in lib.js).
+const activeRecipient = (user) => !!user && user.disabled !== true && (user.status === "approved" || user.role === "admin");
+
 /* One notification email. Idempotent per `notificationId`. */
 async function sendNotificationEmail({ user, type, title, body, taskId = "", eventId = "", url, notificationId, whenText = "", priority = "" }) {
   const to = user && user.email;
   if (!validEmail(to)) { logger.warn("email skipped: invalid recipient", { notificationId, type }); return { status: "skipped", reason: "invalid-email" }; }
-  if (!(user.status === "approved" || user.role === "admin")) return { status: "skipped", reason: "inactive-user" };
+  if (!activeRecipient(user)) return { status: "skipped", reason: "inactive-user" };
   const link = url && url.startsWith("http") ? url : `${APP_URL}${url || "/"}`;
   const { subject, html, text } = buildEmail({ type, title, body, recipientName: user.name, url: link, whenText });
   const meta = { notificationId, userId: user.uid, recipientEmail: to, notificationType: type, taskId, eventId, provider: "resend", idempotencyKey: notificationId };
@@ -318,7 +323,7 @@ async function sendNotificationEmail({ user, type, title, body, taskId = "", eve
 async function sendDigestEmail({ user, items, notificationId }) {
   const to = user && user.email;
   if (!validEmail(to)) return { status: "skipped", reason: "invalid-email" };
-  if (!(user.status === "approved" || user.role === "admin")) return { status: "skipped", reason: "inactive-user" };
+  if (!activeRecipient(user)) return { status: "skipped", reason: "inactive-user" };
   if (!items || !items.length) return { status: "skipped", reason: "empty" };
   const { subject, html, text } = buildDigestEmail({ recipientName: user.name, items, url: `${APP_URL}/` });
   const meta = { notificationId, userId: user.uid, recipientEmail: to, notificationType: "reminder_digest", provider: "resend", idempotencyKey: notificationId };
