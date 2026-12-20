@@ -70,6 +70,25 @@ describe("category workspace failures", () => {
   });
 });
 
+describe("category creation (behaviour behind the source guard in test/category-index.test.js)", () => {
+  test("typing while the first create is still running creates the category once, then saves the latest text to it", async () => {
+    let finish;
+    cat.create = vi.fn((_me, id) => new Promise((r) => { finish = () => r(id); }));
+    const { R } = renderCategory("new");
+    fireEvent.change(await waitFor(() => nameInput()), { target: { value: "Ligh" } });
+    await waitFor(() => expect(cat.create).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    fireEvent.change(nameInput(), { target: { value: "Lighting" } });       // its save timer fires while the create is pending
+    await new Promise((r) => setTimeout(r, 900));
+    expect(cat.create).toHaveBeenCalledTimes(1);
+    await act(async () => { finish(); });
+    await waitFor(() => expect(cat.update).toHaveBeenCalled(), { timeout: 3000 });
+    const newId = cat.create.mock.calls[0][1];
+    expect(cat.update.mock.calls.every((c) => c[1] === newId)).toBe(true);
+    expect(cat.update.mock.calls.at(-1)[2]).toMatchObject({ name: "Lighting" });
+    expect(R.replace).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("lesson video editing", () => {
   const ws = () => workspaceFor({ modules: [{ id: "m1", title: "Part", lessonIds: ["v1"] }],
     lessons: { v1: { title: "Intro", kind: "video", video: null, description: "", createdAtMs: 1, moduleId: "m1" } } });
