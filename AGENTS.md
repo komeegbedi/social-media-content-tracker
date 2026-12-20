@@ -58,6 +58,7 @@ Admin SDK, which bypasses rules (SECURITY.md §1).
 | `src/App.jsx` | App shell and most screens |
 | `src/data.js` | Pure business logic (workflow, permissions, assignment, capacity), mirrored by rules. `grep` treats it as binary: use `grep -a` |
 | `src/workflowTransition.js` | `planTransition`, the transactional status-transition planner |
+| `src/taskEdit.js`, `src/taskFieldSave.js` | Admin editor save planner; per-field production saves (links, blocker) |
 | `src/notificationPolicy.js` | Notification eligibility; mirrored by `functions/notificationPolicy.js` |
 | `src/nav.js`, `src/navHooks.js` | URL-driven routing (`useNav()`) |
 | `src/academy*.js`, `src/Academy*.jsx` | Academy UI, drafts, publish, uploads, markdown |
@@ -153,7 +154,8 @@ outcome) is an **administrative override**, available only through the
 - A status change appends exactly one activity entry with the caller's uid; a same-status edit can't change `activity`; the log can grow by at most one entry per write. A client-written `admin_override` entry is denied for every role.
 - Required links (`pRequiredLinksPresent`): Reel → `video`; Poster → `ig` and `landscape`; Photography → `photos`. They're needed to move into, or be created in, In Review / Approved / Ready to Post / Posted.
 - Non-admin members may change only the fields in `pMemberFieldsOk`. `links`/`blockedOn` need production authority; `caption`/`postLink` need posting authority. Admins aren't limited by that allowlist.
-- Client transitions go through `planTransition` in a transaction: already at the destination → no-op; unexpected source status → no write.
+- Client transitions go through `planTransition` in a transaction: already at the destination → no-op; unexpected source status → no write. Unsaved link edits travel with the transition as `linkEdits`, merged onto the links read in the transaction; a race loser refused by the rules is re-run once (`retryTransitionOnce`).
+- Admin editor saves go through `planTaskEdit` (`src/taskEdit.js`) in a transaction: only the fields changed in the form are written, a field someone else changed meanwhile is a conflict, and assignment identity is re-derived only when the assignment was edited. Content links and "Waiting on" are saved per field (`links.<key>`, `src/taskFieldSave.js`), and "Saved" is shown only after the write is acknowledged.
 
 ### 4.2 Roles and assignment
 

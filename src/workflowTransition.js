@@ -16,6 +16,7 @@
    `planTransition` returns an idempotent no-op — exactly one workflow event is ever
    appended, and no existing activity is lost. */
 import { missingLinks, activityEntry, statusRequiresLinks } from "./data.js";
+import { normalizeLinkEdits } from "./taskFieldSave.js";
 
 // Action-specific capability attribution: which authority the actor is EXERCISING
 // for THIS transition — not merely what their profile could do. Recorded on the
@@ -33,14 +34,17 @@ export function workflowCapability(user, kind) {
 }
 
 /* Decide a workflow advance against the task's CURRENT state. Returns exactly one of:
-     { ok:false, reason:'gone'|'trashed'|'stale'|'links', current? }
+     { ok:false, reason:'gone'|'trashed'|'stale'|'links'|'invalid-link', current?, key? }
      { ok:true, idempotent:true, current }        — already at destination: NO write
      { ok:true, update:{...}, archive:boolean }   — apply `update`; caller adds the
                                                      SDK's updatedAt (+ archivedAt when
                                                      archive) server-timestamp sentinels
-   `actor` is { uid, name, cap } (cap from workflowCapability). */
+   `actor` is { uid, name, cap } (cap from workflowCapability).
+   `linkEdits` ({ key: url }) are the user's unsaved content-link edits: each must be a
+   known link key with a valid URL (or "" to clear), and they are merged onto the links
+   just READ — so another person's newer link (a different key) is never reverted. */
 export function planTransition(cur, opts = {}) {
-  const { fromStatus, toStatus, kind, note, extra = {}, actor } = opts;
+  const { fromStatus, toStatus, kind, note, extra = {}, actor, linkEdits } = opts;
   if (!cur) return { ok: false, reason: "gone" };
   if (cur.deletedAt) return { ok: false, reason: "trashed" };
   // IDEMPOTENT: already at the destination (a retry, or the loser of a race that
@@ -49,7 +53,11 @@ export function planTransition(cur, opts = {}) {
   // STALE: an unexpected current status (a competing action moved it elsewhere) →
   // report without writing, so we never advance from the wrong state.
   if (fromStatus != null && cur.status !== fromStatus) return { ok: false, reason: "stale", current: cur.status };
-  const merged = { ...cur, ...extra };
+  const norm = normalizeLinkEdits(linkEdits);
+  if (!norm.ok) return { ok: false, reason: "invalid-link", key: norm.key };
+  const hasEdits = Object.keys(norm.edits).length > 0;
+  const linksAfter = hasEdits ? { ...(cur.links || {}), ...norm.edits } : null;
+  const merged = { ...cur, ...extra, ...(linksAfter ? { links: linksAfter } : {}) };
   // A transition INTO a link-gated stage (In Review / Approved / Ready to Post /
   // Posted) requires the type's deliverable link(s) to be present AND valid — this
   // covers submit + resubmit, and blocks QA approval of a legacy record whose links
@@ -58,8 +66,23 @@ export function planTransition(cur, opts = {}) {
   const meta = actor ? { uid: actor.uid, cap: actor.cap } : null;
   const entry = activityEntry(kind, actor && actor.name, note != null ? note : toStatus, meta);
   const update = {
-    status: toStatus, ...extra,
+    status: toStatus, ...extra, ...(linksAfter ? { links: linksAfter } : {}),
     activity: [...(cur.activity || []), entry],
   };
   return { ok: true, update, archive: toStatus === "Posted" };
+}
+
+/* Run a transition transaction, retrying ONCE when it is refused by the rules.
+   When two people make the same move at the same moment, the loser's write was planned
+   from the state before the winner's commit; the rules can then refuse it outright
+   (permission-denied) instead of the transaction being retried. Running it again re-reads
+   the winner's state, and planTransition returns its idempotent / stale answer — so the
+   loser hears "already moved" instead of a false failure. A genuine permission problem is
+   refused again and surfaces unchanged. Nothing is written by a refused attempt. */
+export async function retryTransitionOnce(run) {
+  try { return await run(); }
+  catch (e) {
+    if (!String((e && e.code) || "").includes("permission-denied")) throw e;
+    return run();
+  }
 }
