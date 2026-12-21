@@ -333,7 +333,21 @@ service cloud.firestore {
         && request.resource.data.get('qa', false) == false
         && request.resource.data.get('captions', false) == false
         && request.resource.data.get('lead', false) == false
-        && request.resource.data.get('academyEditor', false) == false;
+        && request.resource.data.get('academyEditor', false) == false
+        && !request.resource.data.keys().hasAny(registrationLifecycleFields());
+
+      // Registration decisions (reject, block, review again, reconsider) are made only
+      // by callables (functions/registration.js), in transactions with an audit event.
+      // So no client — admin included — may write these fields, or move a profile
+      // into or out of 'rejected'.
+      function registrationLifecycleFields() {
+        return ['applicationRound', 'rejectedAt', 'rejectedBy', 'reapplyAfter', 'rejectionMessage',
+                'previouslyRejectedAt', 'pendingSource', 'reappliedAt', 'reconsideredAt', 'reconsideredBy'];
+      }
+      function registrationDecisionUntouched() {
+        return !request.resource.data.diff(resource.data).affectedKeys().hasAny(registrationLifecycleFields())
+          && ((resource.data.get('status', '') == 'rejected') == (request.resource.data.get('status', '') == 'rejected'));
+      }
 
       // A QA reviewer is a distinct, non-production department: they must never
       // carry production skills (that's what makes them staffable/recommended).
@@ -346,11 +360,12 @@ service cloud.firestore {
       // to the QA invariant. Members may self-edit ONLY their notification
       // preferences and appearance — nothing else (changing their own
       // skills/flags could game auto-assignment).
-      allow update: if (isAdmin() && qaInvariantOk(request.resource.data))
+      allow update: if (isAdmin() && qaInvariantOk(request.resource.data) && registrationDecisionUntouched())
         || (signedIn() && request.auth.uid == uid
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['notifPrefs', 'appearance']));
-      // Profiles are never deleted by a client: removing a member and rejecting a
-      // registration both go through the removeUser callable (tombstone + audit).
+      // Profiles are never deleted by a client: removing a member goes through the
+      // removeUser callable, and registration decisions through rejectRegistration
+      // (tombstone or rejection + audit).
       allow delete: if false;
 
       // Web-push device tokens: a user manages only their own.

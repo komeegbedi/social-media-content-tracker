@@ -209,7 +209,7 @@ async function runDispatch() {
       if ((inst.channels || []).includes("email")) {
         for (const u of recipients) {
           if (!isActive(u) || !emailAllow(u) || !prefsAllow(u, "reminder")) continue;
-          await enqueueDigestItem(u.uid, today, { taskId: inst.taskId, title: dispTitle, dueText });
+          await enqueueDigestItem(u.uid, today, { taskId: inst.taskId, title: dispTitle, dueText, roles: (inst.recipients && inst.recipients.length ? inst.recipients : ["owner"]) });
         }
       }
       await snap.ref.update({ status: "processed", processedAt: FieldValue.serverTimestamp(), lastError: "" });

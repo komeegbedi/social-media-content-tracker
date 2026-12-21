@@ -15,7 +15,8 @@
 
    Lifecycle of reminderDigests/{uid}_{day}: "pending" (items enqueued) → the
    flush re-checks the recipient (eligible, email on, reminders on) and drops
-   tasks trashed or Posted since → "skipped" (with a note: nothing to send or not
+   tasks trashed or Posted since, and tasks the person is no longer a reminder
+   recipient of (taken off the task after the item was queued) → "skipped" (with a note: nothing to send or not
    allowed) or "sent" (a terminal send outcome); a retryable outcome stays
    "pending" for the next run.
    =================================================================== */
@@ -48,14 +49,25 @@ async function enqueueDigestItem(uid, day, item) {
   }, { merge: true });
 }
 
-// The digest rows whose task hasn't been trashed or Posted since (one read for all
-// of them). A task doc that's missing — clients never hard-delete tasks — is kept.
-async function activeItems(items) {
+// The digest rows still worth emailing to `uid` (one read for all of them): the
+// task hasn't been trashed or Posted since, AND the person is still one of the
+// task's reminder recipients for the roles the reminder was queued for (`roles`,
+// e.g. ["owner","crew"]) — resolved the same way the dispatcher resolves them
+// (resolveTaskRecipients: uid identity, legacy owner name). Someone taken off the
+// task after the item was queued is not emailed about it. Items queued before
+// `roles` was recorded (only possible for digests pending across the release; they
+// are flushed within the day) keep the previous behaviour: no assignment check.
+// A task doc that's missing — clients never hard-delete tasks — is kept.
+async function activeItems(items, { uid = null, users = null, byUid = null } = {}) {
   if (!items.length) return [];
   const snaps = await db.getAll(...items.map((it) => db.doc(`tasks/${it.taskId}`)));
-  return items.filter((_, i) => {
+  const { resolveTaskRecipients } = require("./lib");
+  return items.filter((it, i) => {
     const t = snaps[i].exists ? snaps[i].data() : null;
-    return !t || (!t.deletedAt && t.status !== "Posted");
+    if (!t) return true;
+    if (t.deletedAt || t.status === "Posted") return false;
+    if (!uid || !users || !Array.isArray(it.roles) || !it.roles.length) return true;
+    return resolveTaskRecipients(it.roles, t, users, { byUid, taskId: it.taskId }).includes(uid);
   });
 }
 
@@ -77,7 +89,7 @@ async function flushDigests({ byUid, send } = {}) {
     const why = !recipientEligible("reminder", user) ? "ineligible-recipient"
       : !emailAllow(user) ? "email-off" : !prefsAllow(user, "reminder") ? "type-off" : null;
     if (why) { await doc.ref.update({ status: "skipped", note: why }); continue; }
-    const items = await activeItems(dedupeDigestItems(d.items));
+    const items = await activeItems(dedupeDigestItems(d.items), { uid: d.uid, users: Object.values(byUid), byUid });
     if (!items.length) { await doc.ref.update({ status: "skipped", note: "no-active-items" }); continue; }
     const r = await sendFn({ user, items, notificationId: d.notificationId });
     const terminal = ["sent", "already-sent", "skipped", "suppressed"].includes(r && r.status)
@@ -88,4 +100,4 @@ async function flushDigests({ byUid, send } = {}) {
   return { sent, retry };
 }
 
-module.exports = { digestId, dedupeDigestItems, enqueueDigestItem, flushDigests };
+module.exports = { digestId, dedupeDigestItems, enqueueDigestItem, flushDigests, activeItems };

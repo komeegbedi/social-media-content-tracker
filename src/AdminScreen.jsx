@@ -33,6 +33,7 @@ import { formatDateTime, formatRelativeDays, formatRelativeShort } from "./dateF
 import { centeredScrollTarget } from "./rtlScroll.js";
 import { useNav } from "./navHooks.js";
 import { learnManagePath } from "./nav.js";
+import { REAPPLY_COOLDOWN_DAYS } from "./registration.js";
 
 // Admin content-card kebab actions live in a pure module (adminActions.js) so the
 // "no one-click mark-posted shortcut" invariant is unit-testable.
@@ -249,7 +250,9 @@ function EventSeriesEditor({ doc: d, onSave, onClose }) {
   );
 }
 
-export default function Admin({ me, users, tasks, trashed = [], teamUsers, issues, eventSeries, secReq, focusUser, onEditUser, onEditTask, onDeleteUser, onRemoveUser, onDeleteTask, onRestoreTask, onDuplicateTask, onOpenTask, onAutoAll, onAutoOne, onImport, onResolveIssue, onAssignSuggested, onNewForEvent }) {
+export default function Admin({ me, users, tasks, trashed = [], teamUsers, issues, eventSeries, secReq, focusUser, onEditUser, onEditTask, onRejectApplication, onBlockApplication, onReconsiderApplication, onRemoveUser, onDeleteTask, onRestoreTask, onDuplicateTask, onOpenTask, onAutoAll, onAutoOne, onImport, onResolveIssue, onAssignSuggested, onNewForEvent }) {
+  // Registration decisions (all server callables; each throws its failure in words).
+  const reg = { reject: onRejectApplication, block: onBlockApplication, reconsider: onReconsiderApplication };
   // Start on the requested section (deep-link / notification) so we never flash
   // "Overview" before switching — that intermediate render looked jumpy.
   const [sec, setSec] = useState(() => secReq?.sec || "overview");
@@ -327,14 +330,14 @@ export default function Admin({ me, users, tasks, trashed = [], teamUsers, issue
         </div>
       </nav>
 
-      {sec==="overview" && <AdminOverview tasks={tasks} users={users} h={h}
+      {sec==="overview" && <AdminOverview tasks={tasks} users={users} h={h} reg={reg}
         onGoContent={goContent} onGoPeople={()=>setSec("people")} onGoImport={()=>setSec("import")}
         onGoEvents={()=>setSec("events")}
         onNewContent={()=>onEditTask("new")} onAutoAll={onAutoAll} onNewForEvent={onNewForEvent}
-        onEditUser={onEditUser} onDeleteUser={onDeleteUser} onAssignSuggested={onAssignSuggested} />}
+        onEditUser={onEditUser} onAssignSuggested={onAssignSuggested} />}
 
       {sec==="people" && <div className="sb-adsec sb-adsec-people"><AdminPeople users={users} tasks={tasks} focusUser={focusUser}
-        onEditUser={onEditUser} onDeleteUser={onDeleteUser} onRemoveUser={onRemoveUser}
+        onEditUser={onEditUser} reg={reg} onRemoveUser={onRemoveUser}
         onAssignSuggested={onAssignSuggested} /></div>}
 
       {sec==="content" && <div className="sb-adsec sb-adsec-content"><AdminContent tasks={tasks} trashed={trashed} h={h}
@@ -398,7 +401,7 @@ function AdminActions({ onNewContent, onNewEvent, onAutoAll, onImport }) {
    Home's hierarchy — a hero + digest that answers "what needs me right now",
    then paired widgets (Needs attention · Approvals · Upcoming · Team health ·
    Ready to publish · Activity). Same visual language as Home, leadership data. */
-function AdminOverview({ tasks, users, h, onGoContent, onGoPeople, onGoImport, onGoEvents, onNewContent, onAutoAll, onEditUser, onDeleteUser, onAssignSuggested, onNewForEvent }) {
+function AdminOverview({ tasks, users, h, reg, onGoContent, onGoPeople, onGoImport, onGoEvents, onNewContent, onAutoAll, onEditUser, onAssignSuggested, onNewForEvent }) {
   const health = adminHealth(tasks, users);
   const attention = adminNeedsAttention(tasks);
   const pending = users.filter(u => u.status === "pending");
@@ -503,7 +506,7 @@ function AdminOverview({ tasks, users, h, onGoContent, onGoPeople, onGoImport, o
             ? <div className="sb-empty compact">No one is waiting to be approved.</div>
             : <div className="sb-prowlist">{pending.map(u => (
                 <PendingRow key={u.id} u={u} tasks={tasks}
-                  onReview={()=>onEditUser(u)} onReject={onDeleteUser} onAssignSuggested={onAssignSuggested} />
+                  onReview={()=>onEditUser(u)} reg={reg} onAssignSuggested={onAssignSuggested} />
               ))}</div>}
         </section>
 
@@ -678,9 +681,12 @@ function TrashRow({ r, onRestoreTask }) {
 }
 
 /* A compact pending-approval row: identity + a single primary "Review" action.
-   Reject is tucked into the kebab so the page isn't a wall of danger buttons. */
-function PendingRow({ u, tasks, focus, onReview, onReject, onAssignSuggested }) {
-  const [confirmReject, setConfirmReject] = useState(false);
+   The decisions live in the kebab so the page isn't a wall of danger buttons:
+     Review & approve · Reject application (normal: they keep their sign-in and can
+     ask again after the waiting period) · Reject and block (destructive: the
+     account is removed and can't sign in again; needs an explicit confirmation). */
+function PendingRow({ u, tasks, focus, onReview, reg, onAssignSuggested }) {
+  const [confirm, setConfirm] = useState(null);   // null | "reject" | "block"
   // Arrived from a "waiting for approval" notification (…&user=<id>): scroll this
   // exact person into view and flash them once so they're impossible to miss.
   const rowRef = useRef(null);
@@ -694,27 +700,113 @@ function PendingRow({ u, tasks, focus, onReview, onReject, onAssignSuggested }) 
     }, 200);
     return () => clearTimeout(t);
   }, [focus]);
+  const again = u.pendingSource === "reapplication";
   return (
     <div className={"sb-prow"+(flash?" sb-flash":"")} ref={rowRef}>
       <span className="sb-av" style={{width:38,height:38,fontSize:13}}>{initials(u.name)}</span>
       <div className="sb-prow-main">
         <div className="sb-prow-name"><bdi>{u.name}</bdi></div>
-        <div className="sb-prow-sub"><bdi>{u.email}</bdi> · <span className="sb-pendtag">Pending approval</span></div>
+        <div className="sb-prow-sub"><bdi>{u.email}</bdi> · <span className="sb-pendtag">{again ? "Asked for another review" : "Pending approval"}</span></div>
         <AssignHint user={u} tasks={tasks} onAssign={onAssignSuggested} />
       </div>
       <button className="sb-btn green compact" onClick={onReview}>Review</button>
       <KebabMenu items={[
         { label:"Review & approve", onClick:onReview },
-        { label:"Reject", danger:true, onClick:()=>setConfirmReject(true) },
+        { label:"Reject application", onClick:()=>setConfirm("reject") },
+        { label:"Reject and block", danger:true, onClick:()=>setConfirm("block") },
       ]} />
-      {confirmReject && <ConfirmDialog tone="danger"
-        title={`Reject ${u.name}?`}
-        body="Their pending account will be removed."
-        consequences={["They can register again later if this was a mistake."]}
-        cancelLabel="Keep pending" confirmLabel="Reject account" busyLabel="Rejecting…"
-        onConfirm={()=>onReject(u.id)} onClose={()=>setConfirmReject(false)} />}
+      {confirm==="reject" && <RejectApplicationDialog user={u} onConfirm={(opts)=>reg.reject(u, opts)} onClose={()=>setConfirm(null)} />}
+      {confirm==="block" && <BlockApplicationDialog user={u} onConfirm={(opts)=>reg.block(u, opts)} onClose={()=>setConfirm(null)} />}
     </div>
   );
+}
+
+/* Reject application: the normal decision. Copy states exactly what happens. The
+   message is shown to the applicant; the note is stored only in the admin audit
+   record. */
+export function RejectApplicationDialog({ user, onConfirm, onClose }) {
+  const [message, setMessage] = useState("");
+  const [note, setNote] = useState("");
+  return (
+    <ConfirmDialog tone="warning" icon="warning"
+      title={`Reject ${user.name}'s application?`}
+      body="They won't get access to the board or the Academy."
+      consequences={[
+        "They can still sign in, and they'll see that their application wasn't approved.",
+        `They can ask for another review after ${REAPPLY_COOLDOWN_DAYS} days.`,
+        "You can return them to the review queue at any time.",
+      ]}
+      cancelLabel="Keep pending" confirmLabel="Reject application" busyLabel="Rejecting…"
+      onConfirm={()=>onConfirm({ applicantMessage: message.trim(), privateNote: note.trim() })} onClose={onClose}>
+      <div className="sb-confirm-fields">
+        <label>Message to the applicant (optional)
+          <span className="hint">They'll see this on their screen.</span>
+          <textarea value={message} maxLength={500} onChange={(e)=>setMessage(e.target.value)} />
+        </label>
+        <label>Private note for admins (optional)
+          <span className="hint">Kept in the admin audit record. The applicant never sees it.</span>
+          <textarea value={note} maxLength={1000} onChange={(e)=>setNote(e.target.value)} />
+        </label>
+      </div>
+    </ConfirmDialog>
+  );
+}
+
+/* Reject and block: destructive, permanent in the app. Needs an explicit tick. */
+export function BlockApplicationDialog({ user, onConfirm, onClose }) {
+  const [sure, setSure] = useState(false);
+  const [note, setNote] = useState("");
+  return (
+    <ConfirmDialog tone="danger"
+      title={`Reject and block ${user.name}?`}
+      body="Their application will be rejected and their account blocked."
+      consequences={[
+        "They'll be signed out and can't sign in again with this account.",
+        "They can't ask for another review.",
+        "There's no undo in the app. Unblocking needs manual work by an administrator in the Firebase console.",
+      ]}
+      cancelLabel="Keep pending" confirmLabel="Reject and block" busyLabel="Blocking…"
+      confirmDisabled={!sure} blockedReason={sure ? "" : "Tick the box to confirm."}
+      onConfirm={()=>onConfirm({ privateNote: note.trim() })} onClose={onClose}>
+      <div className="sb-confirm-fields">
+        <label>Private note for admins (optional)
+          <span className="hint">Kept in the admin audit record.</span>
+          <textarea value={note} maxLength={1000} onChange={(e)=>setNote(e.target.value)} />
+        </label>
+        <label className="sb-confirm-check">
+          <input type="checkbox" checked={sure} onChange={(e)=>setSure(e.target.checked)} />
+          <span>I understand this blocks the account permanently.</span>
+        </label>
+      </div>
+    </ConfirmDialog>
+  );
+}
+
+/* Rejected applications: who, when, and when they may ask again. "Return to
+   review queue" reconsiders now, without waiting for the applicant. */
+function RejectedApplications({ users, reg }) {
+  const [target, setTarget] = useState(null);
+  const when = (v) => { const ms = v && typeof v.toMillis === "function" ? v.toMillis() : v && typeof v.seconds === "number" ? v.seconds * 1000 : null; return ms == null ? "" : formatDateTime(ms); };
+  return <>
+    <div className="sb-shead"><h2>Rejected applications</h2><span className="sb-tag">{users.length}</span></div>
+    <div className="sb-prowlist" style={{marginBottom:18}}>
+      {users.map(u => (
+        <div key={u.id} className="sb-prow">
+          <span className="sb-av" style={{width:38,height:38,fontSize:13}}>{initials(u.name)}</span>
+          <div className="sb-prow-main">
+            <div className="sb-prow-name"><bdi>{u.name}</bdi></div>
+            <div className="sb-prow-sub"><bdi>{u.email}</bdi>{when(u.rejectedAt) ? ` · Rejected ${when(u.rejectedAt)}` : ""}{when(u.reapplyAfter) ? ` · Can ask again after ${when(u.reapplyAfter)}` : ""}</div>
+          </div>
+          <button className="sb-btn ghost compact" onClick={()=>setTarget(u)}>Return to review queue</button>
+        </div>
+      ))}
+    </div>
+    {target && <ConfirmDialog tone="neutral" danger={false}
+      title={`Return ${target.name} to the review queue?`}
+      body="Their application goes back to Waiting for approval, without waiting for them to ask."
+      cancelLabel="Cancel" confirmLabel="Return to queue" busyLabel="Returning…"
+      onConfirm={()=>reg.reconsider(target)} onClose={()=>setTarget(null)} />}
+  </>;
 }
 
 // Privacy-safe push status from the user doc summary (no token exposure).
@@ -757,7 +849,7 @@ function PersonCard({ u, tasks, onEdit, onRemove }) {
 }
 
 /* People = approvals + team management: search, filters, grouped roster. */
-function AdminPeople({ users, tasks, focusUser, onEditUser, onDeleteUser, onRemoveUser, onAssignSuggested }) {
+export function AdminPeople({ users, tasks, focusUser, onEditUser, reg, onRemoveUser, onAssignSuggested }) {
   const [q, setQ] = useState("");
   const [pushFilter, setPushFilter] = useState("all");
   const [filter, setFilter] = useState("all");
@@ -768,6 +860,7 @@ function AdminPeople({ users, tasks, focusUser, onEditUser, onDeleteUser, onRemo
   const searching = q.trim().length > 0;
 
   const pending = users.filter(u => u.status === "pending");
+  const rejected = users.filter(u => u.status === "rejected" && u.disabled !== true);
   const allApproved = users.filter(u => u.status === "approved" || u.role === "admin");
   let team = searching ? searchPeople(allApproved, q) : applyPeopleFilter(allApproved, filter);
   if (pushFilter !== "all") team = team.filter(u => pushFilter === "on"
@@ -785,10 +878,13 @@ function AdminPeople({ users, tasks, focusUser, onEditUser, onDeleteUser, onRemo
         <div className="sb-prowlist" style={{marginBottom:18}}>
           {pending.map(u => (
             <PendingRow key={u.id} u={u} tasks={tasks} focus={u.id===focusUser}
-              onReview={()=>onEditUser(u)} onReject={onDeleteUser} onAssignSuggested={onAssignSuggested} />
+              onReview={()=>onEditUser(u)} reg={reg} onAssignSuggested={onAssignSuggested} />
           ))}
         </div>
       </>}
+
+      {/* Rejected applications — kept out of the queue; an admin can return one at any time. */}
+      {rejected.length>0 && <RejectedApplications users={rejected} reg={reg} />}
 
       {/* Search + filters */}
       <div className="sb-field" style={{marginBottom:10}}>

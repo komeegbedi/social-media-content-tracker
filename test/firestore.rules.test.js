@@ -978,3 +978,47 @@ test("profiles are never deleted by a client — removal and rejection go throug
   // Admins still approve and edit profiles directly (subject to the QA invariant).
   await assertSucceeds(updateDoc(doc(as("admin"), "users", "pending"), { status: "approved", skills: ["edit"], location: ["479"] }));
 });
+
+/* Registration lifecycle: reject, block, review again and reconsider are made only by
+   callables (functions/registration.js). No client, admin included, may write the
+   lifecycle fields or move a profile into or out of 'rejected'. */
+const REJECTED = { name: "Rae Rejected", role: "member", status: "rejected", rejectionMessage: "Thanks for applying", applicationRound: 1 };
+
+test("registration: a new profile can't carry lifecycle fields", async () => {
+  const base = { name: "New Person", email: "new@example.test", role: "member", status: "pending" };
+  await assertSucceeds(setDoc(doc(as("fresh1"), "users", "fresh1"), base));
+  for (const extra of [{ applicationRound: 2 }, { pendingSource: "reapplication" }, { reapplyAfter: 1 }, { rejectionMessage: "x" }]) {
+    await assertFails(setDoc(doc(as("fresh2"), "users", "fresh2"), { ...base, ...extra }));
+  }
+});
+
+test("registration: an admin client can't reject, un-reject or write lifecycle fields directly", async () => {
+  await seed("users", "rej", REJECTED);
+  const pending = doc(as("admin"), "users", "pending");
+  await assertFails(updateDoc(pending, { status: "rejected" }));
+  await assertFails(updateDoc(pending, { rejectionMessage: "no" }));
+  await assertFails(updateDoc(pending, { applicationRound: 2 }));
+  await assertFails(updateDoc(pending, { pendingSource: "reconsidered" }));
+  const rej = doc(as("admin"), "users", "rej");
+  await assertFails(updateDoc(rej, { status: "approved" }));
+  await assertFails(updateDoc(rej, { status: "pending" }));
+  await assertFails(updateDoc(rej, { rejectionMessage: deleteField() }));
+  // Admin+QA holds no extra registration authority.
+  await assertFails(updateDoc(doc(as("adminqa"), "users", "pending"), { status: "rejected" }));
+  // Approving a pending registration is still a direct admin write.
+  await assertSucceeds(updateDoc(pending, { status: "approved" }));
+});
+
+test("registration: a rejected applicant can't change their own decision or read the board", async () => {
+  await seed("users", "rej", REJECTED);
+  await seed("tasks", "t1", baseTask());
+  const self = doc(as("rej"), "users", "rej");
+  await assertSucceeds(getDoc(self));
+  await assertSucceeds(updateDoc(self, { appearance: "dark" }));
+  await assertFails(updateDoc(self, { status: "pending" }));
+  await assertFails(updateDoc(self, { reapplyAfter: 0 }));
+  await assertFails(updateDoc(self, { role: "admin" }));
+  await assertFails(getDoc(doc(as("rej"), "tasks", "t1")));
+  await assertFails(getDoc(doc(as("rej"), "users", "member")));
+  await assertFails(deleteDoc(self));
+});

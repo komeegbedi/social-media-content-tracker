@@ -41,6 +41,7 @@ import { upcomingEvents, searchEvents, isoDate, seriesFromDoc, seriesCadenceLabe
 import { planTransition, workflowCapability, retryTransitionOnce } from "./workflowTransition";
 import { editorSnapshot, planTaskEdit, acceptTheirs, EDITOR_FIELD_LABELS } from "./taskEdit.js";
 import { userForm, userPayload, planUserSave, userSaveErrorText } from "./userEdit.js";
+import { accessScreenFor, reapplyState, registrationErrorText, makeRegistrationActions } from "./registration.js";
 import { initFieldState, reconcileFieldState, editField, planFieldSave, settleFieldSave, saveConfirmed, hasUnsavedFieldEdits, pendingLinkEdits, linkView,
   markLinksSaved, classifySaveError, SAVE_ERROR_TEXT, LINK_KEYS } from "./taskFieldSave.js";
 import { useNotifications, NOTIF_META, NOTIF_FALLBACK, PREF_TYPES, NOTIF_SECTIONS, effectivePrefs, timeAgo } from "./notifications";
@@ -997,9 +998,13 @@ export default function App() {
   else if (profile === undefined) screen = <Loading label="Loading your account…" />;
   else if (profile === null) screen = <Loading label="Setting up your account…" />;
   else {
-    const isAdmin = profile.role === "admin";
-    const approved = profile.status === "approved" || isAdmin;
-    screen = approved ? <Board profile={profile} isAdmin={isAdmin} /> : <Pending profile={profile} />;
+    // pending → waiting screen; rejected → its own screen (never back in the queue
+    // on sign-in); removed/disabled → no access; approved or admin → the board.
+    const access = accessScreenFor(profile);
+    screen = access === "board" ? <Board profile={profile} isAdmin={profile.role === "admin"} />
+      : access === "rejected" ? <Rejected profile={profile} />
+      : access === "no-access" ? <NoAccess />
+      : <Pending profile={profile} />;
   }
 
   return <><OfflineBanner online={online} />{screen}</>;
@@ -1206,6 +1211,82 @@ function Pending({ profile }) {
           <div className="sb-btnrow">
             <button className="sb-btn ghost" onClick={signOutClean}>Sign out</button>
           </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ===================================================================
+   REJECTED APPLICATION
+   The applicant keeps their sign-in but has no access. They can ask for another
+   review once the server's date has passed (requestRegistrationReview checks it
+   again); on success their profile turns pending and the waiting screen shows.
+   Only the applicant-visible message is shown — never an admin's private note.
+   =================================================================== */
+export function Rejected({ profile, request = (p) => callFunction("requestRegistrationReview", p), now = () => Date.now() }) {
+  useEffect(() => setView("rejected"), []);
+  const [tick, setTick] = useState(0);
+  const st = reapplyState(profile, now());
+  const [state, setState] = useState({ busy: false, err: "", sent: false });
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
+  // The button turns on by itself when the date passes while this screen is open.
+  useEffect(() => {
+    if (st.canRequest || st.after == null) return undefined;
+    const t = setTimeout(() => setTick((n) => n + 1), Math.min(Math.max(st.after - now(), 0) + 500, 2147483000));
+    return () => clearTimeout(t);
+  }, [st.canRequest, st.after, tick]); // eslint-disable-line react-hooks/exhaustive-deps
+  const ask = async () => {
+    if (state.busy || !st.canRequest) return;
+    setState({ busy: true, err: "", sent: false });
+    try {
+      await request({});
+      if (mounted.current) setState({ busy: false, err: "", sent: true });
+    } catch (e) {
+      if (mounted.current) setState({ busy: false, err: registrationErrorText(e, "reapply"), sent: false });
+    }
+  };
+  const first = String(profile.name || "").split(" ")[0];
+  const message = typeof profile.rejectionMessage === "string" ? profile.rejectionMessage.trim() : "";
+  return (
+    <div className="sb-pending">
+      <div className="box">
+        <div className="sb-lwordmark"><span className="ifc">IFC</span>Creatives Board</div>
+        <div className="sb-statuscard" aria-labelledby="sb-rejected-t">
+          <div className="ic" aria-hidden="true"><InformationCircleIcon className="hi" /></div>
+          <h1 id="sb-rejected-t">Your application wasn't approved{first ? `, ${first}` : ""}</h1>
+          <p>You don't currently have access to IFC Creatives Board.</p>
+          {message && <div className="sb-rejectmsg"><b>Message from the team</b><p dir="auto">{message}</p></div>}
+          <p>{st.canRequest ? "You can request another review now." : st.dateText ? `You can request another review after ${st.dateText}.` : "You'll be able to request another review soon."}
+            {" "}If you believe this was a mistake, please contact your creative team lead.</p>
+          {state.err && <div className="sb-lerr" role="alert">{state.err}</div>}
+          {state.sent && <div className="sb-lok" role="status">Request sent. An admin will review your application again.</div>}
+          <div className="sb-btnrow">
+            <button className="sb-btn" onClick={ask} disabled={!st.canRequest || state.busy || state.sent}
+              aria-busy={state.busy} aria-describedby={!st.canRequest ? "sb-rejected-when" : undefined}>
+              {state.busy ? "Sending…" : "Request review again"}</button>
+            <button className="sb-btn ghost" onClick={signOutClean}>Sign out</button>
+          </div>
+          {!st.canRequest && <p id="sb-rejected-when" className="sb-visually-hidden">{st.dateText ? `Available after ${st.dateText}.` : "Not available yet."}</p>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* A removed or disabled account that still has a session open on this device. */
+export function NoAccess() {
+  useEffect(() => setView("no-access"), []);
+  return (
+    <div className="sb-pending">
+      <div className="box">
+        <div className="sb-lwordmark"><span className="ifc">IFC</span>Creatives Board</div>
+        <div className="sb-statuscard">
+          <div className="ic warn" aria-hidden="true"><ExclamationTriangleIcon className="hi" /></div>
+          <h1>This account no longer has access</h1>
+          <p>If you think this is a mistake, please contact your creative team lead.</p>
+          <div className="sb-btnrow"><button className="sb-btn ghost" onClick={signOutClean}>Sign out</button></div>
         </div>
       </div>
     </div>
@@ -1878,10 +1959,13 @@ function Board({ profile, isAdmin }) {
     setEditUser(null);
     flashBanner(approve ? "Member approved" : res.changed ? "Team member updated" : "No changes to save", "ok");
   };
-  // Rejecting a registration goes through the same server removal as removing a member
-  // (removeUser callable: profile tombstoned, sign-in disabled, audited); the client never
-  // deletes a profile itself.
-  const rejectUser = (id) => withFeedback(callFunction("removeUser", { targetUid: id, policy: { mode: "unassign" } }), "Registration rejected", "Rejecting…").catch(() => {});
+  // Registration decisions are server callables (functions/registration.js), each in a
+  // transaction that refuses a stale decision (someone else already approved, rejected
+  // or removed the person). A failure is THROWN in words, so the confirmation dialog
+  // stays open, shows why and can be retried (src/registration.js).
+  //   reject: the application is rejected; sign-in stays on; they may ask again later.
+  //   block:  rejected AND the account removed (the removal saga: sign-in disabled).
+  const registrationActions = makeRegistrationActions({ call: callFunction, flash: (msg) => flashBanner(msg, "ok") });
   // Team removal: runs the server-side removal saga (tombstone + Auth DISABLE +
   // chunked task detachment + audit). The client never mutates tasks or deletes the
   // profile directly — that's all trusted backend work. NOTE: this is recoverable in
@@ -1891,7 +1975,7 @@ function Board({ profile, isAdmin }) {
     const call = (p) => callFunction("removeUser", p);
     let res = null;
     await withFeedback(
-      call({ targetUid: user.id, policy: { mode: mode || "unassign", reassignToUid: mode === "reassign" ? target : undefined } }).then((r) => { res = r; }),
+      call({ targetUid: user.id, expectedStatus: "approved", policy: { mode: mode || "unassign", reassignToUid: mode === "reassign" ? target : undefined } }).then((r) => { res = r; }),
       "Removed from team", "Removing from team…");
     // The chosen person could no longer take the work by the time it was moved
     // (server re-check): their tasks were left needing an owner instead.
@@ -2037,7 +2121,7 @@ function Board({ profile, isAdmin }) {
                   <Admin me={me} users={allUsers} tasks={activeTasks} trashed={trashedTasks(tasks)} teamUsers={users} issues={issues} eventSeries={eventSeries}
                     secReq={adminSecReq} focusUser={nav.user}
                     onEditUser={setEditUser} onEditTask={setEditTask}
-                    onDeleteUser={rejectUser} onRemoveUser={removeUserWithTasks} onDeleteTask={moveToTrash} onRestoreTask={restoreTask}
+                    onRejectApplication={registrationActions.reject} onBlockApplication={registrationActions.block} onReconsiderApplication={registrationActions.reconsider} onRemoveUser={removeUserWithTasks} onDeleteTask={moveToTrash} onRestoreTask={restoreTask}
                     onDuplicateTask={duplicateTask} onOpenTask={setOpenId}
                     onAutoAll={autoAll} onAutoOne={autoOne} onImport={importTasks} onResolveIssue={resolveIssue}
                     onAssignSuggested={assignSuggested} onNewForEvent={newForEvent} />
@@ -2171,17 +2255,9 @@ function Board({ profile, isAdmin }) {
           A non-"new" id with no active match (trashed or missing) renders nothing —
           the route can't reach an editable Trash editor. Only admins create or edit
           content (firestore.rules), so for anyone else a ?compose / ?edit link opens nothing. */}
-      {!isAdmin ? null : editTask==="new" ? (
-        <TaskEditor task={null} prefill={editPrefill} users={users} allTasks={activeTasks}
-          defaultReminders={notifSettings?.defaultReminders}
-          onClose={()=>setEditTask(null)}
-          onSave={(t)=>saveTask(t)} onAuto={(t)=>autoAssign(t, users, activeTasks)} />
-      ) : (editTask && editTaskObj && (
-        <TaskEditor key={editTaskObj.id} task={editTaskObj} gone={editTaskGone} prefill={editPrefill} users={users} allTasks={activeTasks}
-          defaultReminders={notifSettings?.defaultReminders}
-          onClose={()=>setEditTask(null)}
-          onSave={(t, edit)=>saveTask(t, edit)} onAuto={(t)=>autoAssign(t, users, activeTasks)} />
-      ))}
+      <TaskEditorOverlay isAdmin={isAdmin} editTask={editTask} editTaskObj={editTaskObj} editTaskGone={editTaskGone}
+        prefill={editPrefill} users={users} activeTasks={activeTasks} defaultReminders={notifSettings?.defaultReminders}
+        onClose={()=>setEditTask(null)} onSave={(t, edit)=>saveTask(t, edit)} onAuto={(t)=>autoAssign(t, users, activeTasks)} />
       {editUser && (
         <UserEditor user={editUser} onClose={()=>setEditUser(null)}
           onSave={(edit)=>saveUserProfile(editUser.id, edit)} onApprove={(edit)=>saveUserProfile(editUser.id, { ...edit, approve: true })} />
@@ -2189,6 +2265,22 @@ function Board({ profile, isAdmin }) {
       {showReport && <ReportIssue onClose={()=>setShowReport(false)} />}
     </div>
     </TaskAdminContext.Provider>
+  );
+}
+
+/* The content editor opened by ?compose / ?edit. Only admins create or edit content
+   (firestore.rules), so for anyone else these links render nothing. A non-"new" id
+   with no ACTIVE match (trashed or missing) also renders nothing. */
+export function TaskEditorOverlay({ isAdmin, editTask, editTaskObj, editTaskGone, prefill, users, activeTasks, defaultReminders, onClose, onSave, onAuto }) {
+  if (!isAdmin || !editTask) return null;
+  if (editTask === "new") return (
+    <TaskEditor task={null} prefill={prefill} users={users} allTasks={activeTasks} defaultReminders={defaultReminders}
+      onClose={onClose} onSave={(t)=>onSave(t)} onAuto={onAuto} />
+  );
+  if (!editTaskObj) return null;
+  return (
+    <TaskEditor key={editTaskObj.id} task={editTaskObj} gone={editTaskGone} prefill={prefill} users={users} allTasks={activeTasks}
+      defaultReminders={defaultReminders} onClose={onClose} onSave={onSave} onAuto={onAuto} />
   );
 }
 
@@ -3332,7 +3424,7 @@ export function KebabMenu({ items }) {
    unless the user deliberately tabs to the destructive button. */
 export function ConfirmDialog({ title, body, consequences, note, confirmLabel = "Delete", cancelLabel = "Cancel",
                          tone, icon, danger = true, busyLabel, onConfirm, onClose,
-                         confirmDisabled = false, blockedReason = "", retry = null }) {   // e.g. until an impact check succeeds
+                         confirmDisabled = false, blockedReason = "", retry = null, children = null }) {   // e.g. until an impact check succeeds
   const t = tone || (danger ? "danger" : "neutral");
   const ic = icon || (t === "danger" ? "danger" : t === "warning" ? "warning" : "neutral");
   const [busy, setBusy] = useState(false);
@@ -3364,6 +3456,7 @@ export function ConfirmDialog({ title, body, consequences, note, confirmLabel = 
         {consequences && consequences.length>0 &&
           <ul className="sb-confirm-list">{consequences.map((c,i)=><li key={i}>{c}</li>)}</ul>}
         {note && <p className="sb-confirm-note">{note}</p>}
+        {children}
         {err && <div className="sb-lerr" role="alert" style={{marginTop:12,marginBottom:0}}>{err}</div>}
         {blockedReason && <p id="sb-confirm-why" className="sb-confirm-note" role="status">{blockedReason}</p>}
         <div className="sb-btnrow" style={{marginTop:16}}>
