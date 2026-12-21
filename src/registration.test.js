@@ -124,11 +124,15 @@ test("removeWithFeedback: success says so once; a partial reassignment is a warn
 });
 
 /* REG-13: a blocked or removed account (Auth "user-disabled") gets an understandable
-   message that gives nothing away; every other sign-in message is unchanged. */
-test("signInErrorText: a disabled account is told it can't sign in, without saying why", async () => {
-  const { signInErrorText } = await import("./registration.js");
+   message that gives nothing away — the same words as a wrong password or an unknown
+   email, because Auth can answer "user-disabled" even for a wrong password. */
+test("signInErrorText: a disabled account can't be told apart from wrong details, and the words say what to do", async () => {
+  const { signInErrorText, SIGN_IN_REFUSED_TEXT } = await import("./registration.js");
   const t = signInErrorText({ code: "auth/user-disabled", message: "Firebase: Error (auth/user-disabled)." });
-  assert.equal(t, "We couldn't sign you in with this account. If you think this is a mistake, contact your creative team lead.");
+  assert.equal(t, "Email or password isn't right, or this account can't sign in. Check your details and try again, or contact your creative team lead.");
+  assert.equal(t, SIGN_IN_REFUSED_TEXT);
+  for (const code of ["auth/invalid-credential", "auth/invalid-login-credentials", "auth/wrong-password", "auth/user-not-found"])
+    assert.equal(signInErrorText({ code }), t, code);
   assert.doesNotMatch(t, /block|remov|reject|disabl|Firebase|auth\//i);
   assert.notEqual(t, signInErrorText({ code: "auth/internal-error" }));
 });
@@ -136,9 +140,6 @@ test("signInErrorText: a disabled account is told it can't sign in, without sayi
 test("signInErrorText: the other sign-in messages are unchanged", async () => {
   const { signInErrorText } = await import("./registration.js");
   const cases = {
-    "auth/invalid-credential": "Email or password isn't right.",
-    "auth/wrong-password": "Email or password isn't right.",
-    "auth/user-not-found": "Email or password isn't right.",
     "auth/email-already-in-use": "That email already has an account. Try signing in.",
     "auth/weak-password": "Password should be at least 6 characters.",
     "auth/invalid-email": "That doesn't look like a valid email.",
