@@ -58,10 +58,12 @@ async function removeUserCore({ database, callerUid, targetUid, policy, expected
   //    "already removed" shortcut below; it has to finish the remaining phases.
   const run = () => runRemoval({
     db: database, opRef, targetUid, targetName: target ? target.name : (existing.exists ? existing.data().targetName : ""),
-    removedBy: callerUid, disableAuthUser: disable, hooks: deps.hooks || {},
+    removedBy: callerUid, disableAuthUser: disable, hooks: deps.hooks || {}, now: deps.now, detachPage: deps.detachPage,
   });
   if (existing.exists) {
-    if (existing.data().phase === "done") return { ok: true, opId: opRef.id, phase: "done", alreadyDone: true, ...(await fallbackOf(opRef)) };
+    // A completed removal is terminal: running it again does no external work, but
+    // repairs a profile marker left unfinished (the saga's claim step).
+    if (existing.data().phase === "done") { await run(); return { ok: true, opId: opRef.id, phase: "done", alreadyDone: true, ...(await fallbackOf(opRef)) }; }
     const phase = await run();
     return { ok: true, opId: opRef.id, phase, ...(await fallbackOf(opRef)) };
   }
