@@ -204,3 +204,68 @@ describe("unfinished removals", () => {
     expect(flash).toHaveBeenCalledWith("Removal finished");
   });
 });
+
+/* The decision commits before the call returns (a block then finishes the removal in
+   the same call), so the person leaves the queue while the dialog is still waiting.
+   The dialog must outlive the row: it reports the result, success or failure. */
+describe("a decision whose person leaves the queue before the call settles", () => {
+  function live(call, users = [PAT]) {
+    const flash = vi.fn();
+    const a = makeRegistrationActions({ call, flash });
+    const reg = { reject: vi.fn(a.reject), block: vi.fn(a.block), reconsider: vi.fn(a.reconsider), finishRemoval: vi.fn(a.finishRemoval) };
+    const ui = (list) => <AdminPeople users={list} tasks={[]} onEditUser={vi.fn()} reg={reg} onRemoveUser={vi.fn()} onAssignSuggested={vi.fn()} />;
+    const r = render(ui(users));
+    return { flash, reg, show: (list) => r.rerender(ui(list)) };
+  }
+  const blocked = { ...PAT, status: "removed", disabled: true, removalState: "in_progress" };
+
+  test("Reject and block: a failure after the person left the queue is still shown, with a retry", async () => {
+    const d = deferred();
+    const call = vi.fn(() => d.promise);
+    const { show, flash } = live(call);
+    openMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Reject and block" }));
+    fireEvent.click(within(dialog()).getByRole("checkbox"));
+    await act(async () => { fireEvent.click(within(dialog()).getByRole("button", { name: "Reject and block" })); });
+    show([blocked]);                                                  // the decision committed: no longer pending
+    expect(screen.queryByText("Waiting for approval")).toBeNull();
+    expect(dialog()).toBeInTheDocument();                             // still waiting for the call
+    expect(within(dialog()).getByRole("button", { name: "Blocking…" })).toBeDisabled();
+    await act(async () => { d.reject(Object.assign(new Error("internal"), { code: "functions/internal" })); });
+    expect(within(dialog()).getByRole("alert").textContent).toMatch(/\w/);   // told it failed
+    expect(flash).not.toHaveBeenCalled();
+    call.mockImplementation(async () => ({ data: { ok: true } }));
+    await act(async () => { fireEvent.click(within(dialog()).getByRole("button", { name: "Reject and block" })); });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(call.mock.calls[1][1]).toEqual(call.mock.calls[0][1]);     // the same decision, same round
+    expect(flash).toHaveBeenCalledWith("Application rejected and account blocked");
+  });
+
+  test("Reject and block: success after the person left the queue closes the dialog and confirms", async () => {
+    const d = deferred();
+    const { show, flash } = live(vi.fn(() => d.promise));
+    openMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Reject and block" }));
+    fireEvent.click(within(dialog()).getByRole("checkbox"));
+    await act(async () => { fireEvent.click(within(dialog()).getByRole("button", { name: "Reject and block" })); });
+    show([blocked]);
+    expect(dialog()).toBeInTheDocument();
+    await act(async () => { d.resolve({ data: { ok: true, phase: "done" } }); });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(flash).toHaveBeenCalledWith("Application rejected and account blocked");
+  });
+
+  test("Reject application: if another admin decided first, the open dialog stays and shows the server's reason", async () => {
+    const call = vi.fn(async () => { throw Object.assign(new Error("This person is no longer waiting for approval. Refresh to see their account."), { code: "functions/failed-precondition" }); });
+    const { show } = live(call);
+    openMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Reject application" }));
+    fireEvent.change(within(dialog()).getByLabelText(/Message to the applicant/), { target: { value: "typed before the other admin acted" } });
+    show([{ ...PAT, status: "rejected" }]);                           // admin 2 rejected meanwhile
+    expect(dialog()).toBeInTheDocument();                             // typed text not silently thrown away
+    expect(within(dialog()).getByLabelText(/Message to the applicant/).value).toBe("typed before the other admin acted");
+    await act(async () => { fireEvent.click(within(dialog()).getByRole("button", { name: "Reject application" })); });
+    expect(within(dialog()).getByRole("alert").textContent).toMatch(/no longer waiting for approval/);
+  });
+});
