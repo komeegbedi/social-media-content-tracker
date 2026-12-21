@@ -78,11 +78,31 @@ export function registrationErrorText(e, action = "reject") {
   return FALLBACK[action] || FALLBACK.reject;
 }
 
+/* What a finished removal did with the person's work, for the admin's banner.
+   `data` is the removeUser result: `reassignFallback` (why the chosen person could
+   no longer take the work) and `reassignment` ({ reassigned, unassigned, toName }).
+   Returns { text, warn }: warn when any work was left unassigned instead of
+   reassigned, so the admin knows to follow up. */
+export function removalOutcomeText(data, done = "Removed from team") {
+  const fallback = data && data.reassignFallback;
+  if (!fallback) return { text: done, warn: false };
+  const r = (data && data.reassignment) || {};
+  const why = String(fallback).replace(/\.$/, "");
+  const n = r.reassigned || 0;
+  if (n > 0) {
+    const m = r.unassigned || 0;
+    const tasks = (k) => `${k} task${k === 1 ? "" : "s"}`;
+    const left = m > 0 ? `${tasks(m)} ${m === 1 ? "was" : "were"} left unassigned` : "the rest were left unassigned";
+    return { text: `${done}. Only part of their work was reassigned: ${tasks(n)} went to ${r.toName || "the person you chose"}, and ${left}. ${why}.`, warn: true };
+  }
+  return { text: `${done}. Their tasks were left unassigned: ${why}.`, warn: true };
+}
+
 /* The admin's registration actions. Each calls its server callable and, on failure,
    THROWS an Error whose message is already in words (registrationErrorText) — so the
    confirmation dialog stays open, shows why and offers a retry (the server side is
-   idempotent). `call(name, payload)` is the callable invoker; `flash(msg)` reports
-   success. Nothing is swallowed. */
+   idempotent). `call(name, payload)` is the callable invoker; `flash(msg, tone?)` reports
+   success (tone "err" when part of the work needs follow-up). Nothing is swallowed. */
 export function makeRegistrationActions({ call, flash = () => {} }) {
   // `expectedRound`: the round captured when the dialog opened (else the round on `user`).
   const decide = async (user, mode, { applicantMessage = "", privateNote = "", expectedRound = applicationRoundOf(user) } = {}) => {
@@ -101,9 +121,12 @@ export function makeRegistrationActions({ call, flash = () => {} }) {
     // Finish a removal or block that stopped part-way. resumeOnly: the server never
     // starts a new removal from this.
     finishRemoval: async (user) => {
-      try { await call("removeUser", { targetUid: user.id, resumeOnly: true }); }
+      let res;
+      try { res = await call("removeUser", { targetUid: user.id, resumeOnly: true }); }
       catch (e) { throw new Error(registrationErrorText(e, "finish")); }
-      flash("Removal finished");
+      // A team removal finished here may have left part of the work unassigned.
+      const out = removalOutcomeText(res && res.data, "Removal finished");
+      if (out.warn) flash(out.text, "err"); else flash(out.text);
     },
   };
 }

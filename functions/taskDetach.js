@@ -84,16 +84,48 @@ function detachPatch(task, userName, mode, resolvedTargetName, removedUid, resol
    task not having changed since this chunk read it (lastUpdateTime): if an admin
    edits one of the tasks meanwhile, the whole chunk (cursor included) is refused
    and re-read, so their edit is never overwritten by a patch computed from the
-   older copy. `hooks.afterChunk` / `hooks.beforeCommit` are test seams.
+   older copy. `hooks.afterChunk` / `hooks.beforeCommit` / `hooks.inChunk` are test
+   seams.
    `verifyOp(opData, expectedCursor)` (the removal saga's ownership check): when
    given, each chunk commits in a transaction that first re-reads the op and calls
    it — it throws if this worker no longer owns the op or the cursor has moved, so a
    stale worker can't write tasks or move the cursor backwards — and returns extra
-   op fields to write (the lease renewal). */
+   op fields to write (the lease renewal).
+   Reassignment (transactional path): the same transaction also re-reads the
+   reassignment target and checks it can still take production work
+   (reassignTargetIssue), so the check and the chunk's task writes commit together —
+   a profile change racing the chunk either lands first (and is seen) or makes the
+   transaction retry. Once the target is found ineligible, the op records
+   `reassignStopped` (and `reassignFallback`) and this and every later chunk, by any
+   worker, leave the work unassigned. Tasks already reassigned are kept. Owner
+   slots moved are counted per chunk in `detachCounts` (committed with the cursor,
+   so exactly once). */
 const MAX_CHUNK_ATTEMPTS = 5;
 const isConflict = (e) => e && !e.removalSuperseded && (e.code === 9 || e.code === 10 || e.code === "failed-precondition" || e.code === "aborted");
+// Patches for one chunk, plus how many owner slots were reassigned / left unassigned.
+function chunkWrites(docs, userName, mode, resolvedTargetName, removedUid, resolvedTargetUid) {
+  const writes = [];
+  const counts = { reassigned: 0, unassigned: 0 };
+  for (const doc of docs) {
+    const t = doc.data();
+    if (t.status === "Posted") continue;              // history — never touched
+    // A trashed task is inactive and its data is preserved AS-IS while in Trash —
+    // detachment leaves its owner/crew untouched. Consequence (documented): if the
+    // content is later RESTORED after this user was removed, it re-enters active
+    // views still showing the removed (disabled) person; the admin then reassigns
+    // it through the normal owner/crew flow, exactly like any restored content.
+    if (t.deletedAt) continue;
+    const patch = detachPatch(t, userName, mode, resolvedTargetName, removedUid, resolvedTargetUid);
+    if (!patch) continue;
+    if ("owner" in patch) counts[patch.ownerUid && mode === "reassign" ? "reassigned" : "unassigned"]++;
+    patch.updatedAt = FieldValue.serverTimestamp();
+    writes.push({ ref: doc.ref, patch, time: doc.updateTime });
+  }
+  return { writes, counts };
+}
 async function detachTasks({ db, opRef, userName, mode, resolvedTargetName, removedUid, resolvedTargetUid, page = 400, hooks = {}, verifyOp = null }) {
   let cursor = (await opRef.get()).data().taskCursor || null;
+  const reassigning = mode === "reassign" && !!resolvedTargetUid;
   for (;;) {
     let snap;
     for (let attempt = 1; ; attempt++) {
@@ -102,31 +134,43 @@ async function detachTasks({ db, opRef, userName, mode, resolvedTargetName, remo
       snap = await q.get();
       if (snap.empty) break;
 
-      const writes = [];
-      for (const doc of snap.docs) {
-        const t = doc.data();
-        if (t.status === "Posted") continue;              // history — never touched
-        // A trashed task is inactive and its data is preserved AS-IS while in Trash —
-        // detachment leaves its owner/crew untouched. Consequence (documented): if the
-        // content is later RESTORED after this user was removed, it re-enters active
-        // views still showing the removed (disabled) person; the admin then reassigns
-        // it through the normal owner/crew flow, exactly like any restored content.
-        if (t.deletedAt) continue;
-        const patch = detachPatch(t, userName, mode, resolvedTargetName, removedUid, resolvedTargetUid);
-        if (patch) { patch.updatedAt = FieldValue.serverTimestamp(); writes.push({ ref: doc.ref, patch, time: doc.updateTime }); }
-      }
       const next = snap.docs[snap.docs.length - 1].id;
       if (hooks.beforeCommit) await hooks.beforeCommit(attempt);
       const from = cursor;
       try {
         if (verifyOp) {
           await db.runTransaction(async (tx) => {
-            const cur = (await tx.get(opRef)).data();
+            const [os, ts] = await Promise.all([
+              tx.get(opRef),
+              reassigning ? tx.get(db.doc(`users/${resolvedTargetUid}`)) : Promise.resolve(null),
+            ]);
+            const cur = os.data();
             const extra = verifyOp(cur, from) || {};
+            let effective = mode, stop = null;
+            if (reassigning) {
+              if (cur.reassignStopped) effective = "unassign";
+              else {
+                const issue = reassignTargetIssue(ts.exists ? ts.data() : null);
+                // Recorded only when this chunk has work it would have reassigned, so
+                // the stop always means something was left unassigned.
+                if (issue && chunkWrites(snap.docs, userName, mode, resolvedTargetName, removedUid, resolvedTargetUid).counts.reassigned > 0) {
+                  effective = "unassign"; stop = issue[1];
+                }
+              }
+            }
+            if (hooks.inChunk) await hooks.inChunk({ attempt, effective, stop });
+            const { writes, counts } = chunkWrites(snap.docs, userName, effective, resolvedTargetName, removedUid, resolvedTargetUid);
             for (const w of writes) tx.update(w.ref, w.patch, { lastUpdateTime: w.time });
-            tx.update(opRef, { taskCursor: next, ...extra, updatedAt: FieldValue.serverTimestamp() });
+            tx.update(opRef, {
+              taskCursor: next, ...extra,
+              ...(stop ? { reassignStopped: { reason: stop, afterCursor: from || null, at: FieldValue.serverTimestamp() }, reassignFallback: stop } : {}),
+              ...(counts.reassigned ? { "detachCounts.reassigned": FieldValue.increment(counts.reassigned) } : {}),
+              ...(counts.unassigned ? { "detachCounts.unassigned": FieldValue.increment(counts.unassigned) } : {}),
+              updatedAt: FieldValue.serverTimestamp(),
+            });
           });
         } else {
+          const { writes } = chunkWrites(snap.docs, userName, mode, resolvedTargetName, removedUid, resolvedTargetUid);
           const batch = db.batch();
           for (const w of writes) batch.update(w.ref, w.patch, { lastUpdateTime: w.time });
           batch.update(opRef, { taskCursor: next, updatedAt: FieldValue.serverTimestamp() });

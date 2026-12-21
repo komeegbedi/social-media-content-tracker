@@ -41,7 +41,7 @@ import { upcomingEvents, searchEvents, isoDate, seriesFromDoc, seriesCadenceLabe
 import { planTransition, workflowCapability, retryTransitionOnce } from "./workflowTransition";
 import { editorSnapshot, planTaskEdit, acceptTheirs, EDITOR_FIELD_LABELS } from "./taskEdit.js";
 import { userForm, userPayload, planUserSave, userSaveErrorText } from "./userEdit.js";
-import { accessScreenFor, reapplyState, registrationErrorText, makeRegistrationActions, applicationRoundOf } from "./registration.js";
+import { accessScreenFor, reapplyState, registrationErrorText, makeRegistrationActions, applicationRoundOf, removalOutcomeText } from "./registration.js";
 import { initFieldState, reconcileFieldState, editField, planFieldSave, settleFieldSave, saveConfirmed, hasUnsavedFieldEdits, pendingLinkEdits, linkView,
   markLinksSaved, classifySaveError, SAVE_ERROR_TEXT, LINK_KEYS } from "./taskFieldSave.js";
 import { useNotifications, NOTIF_META, NOTIF_FALLBACK, PREF_TYPES, NOTIF_SECTIONS, effectivePrefs, timeAgo } from "./notifications";
@@ -1973,7 +1973,7 @@ function Board({ profile, isAdmin }) {
   // stays open, shows why and can be retried (src/registration.js).
   //   reject: the application is rejected; sign-in stays on; they may ask again later.
   //   block:  rejected AND the account removed (the removal saga: sign-in disabled).
-  const registrationActions = makeRegistrationActions({ call: callFunction, flash: (msg) => flashBanner(msg, "ok") });
+  const registrationActions = makeRegistrationActions({ call: callFunction, flash: (msg, tone) => flashBanner(msg, tone || "ok") });
   // Team removal: runs the server-side removal saga (tombstone + Auth DISABLE +
   // chunked task detachment + audit). The client never mutates tasks or deletes the
   // profile directly — that's all trusted backend work. NOTE: this is recoverable in
@@ -1985,10 +1985,10 @@ function Board({ profile, isAdmin }) {
     await withFeedback(
       call({ targetUid: user.id, expectedStatus: "approved", policy: { mode: mode || "unassign", reassignToUid: mode === "reassign" ? target : undefined } }).then((r) => { res = r; }),
       "Removed from team", "Removing from team…");
-    // The chosen person could no longer take the work by the time it was moved
-    // (server re-check): their tasks were left needing an owner instead.
-    const fallback = res && res.data && res.data.reassignFallback;
-    if (fallback) flashBanner(`Removed from team. Their tasks were left unassigned: ${fallback.replace(/\.$/, "")}.`, "err");
+    // The chosen person could no longer take the work when it was moved (server
+    // re-check, before or part-way through): the rest was left needing an owner.
+    const out = removalOutcomeText(res && res.data);
+    if (out.warn) flashBanner(out.text, "err");
   };
 
   /* ---- bulk-assign imported "Pending" tasks to a newly-matched user ---- */

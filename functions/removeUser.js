@@ -9,7 +9,7 @@ const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { logger } = require("firebase-functions/v2");
 const { getAuth } = require("firebase-admin/auth");
 const { db, FieldValue } = require("./lib");
-const { removalOpId, validateCaller, validateTarget, runRemoval, buildTombstonePatch } = require("./removalSaga");
+const { removalOpId, validateCaller, validateTarget, runRemoval, buildTombstonePatch, reassignmentSummary } = require("./removalSaga");
 const { validatePolicy } = require("./taskDetach");
 
 // Disable the Auth account (never delete it). A missing Auth account is
@@ -120,11 +120,16 @@ function staleIssue(target, expectedStatus) {
   if (target.status === "approved") return "Another admin has already approved this person. Refresh to see their account.";
   return "This account changed while you were deciding. Refresh and try again.";
 }
-// When the reassignment target could no longer take the work at detach time, the
-// tasks were left unassigned instead — reported so the admin can follow up.
+// When the reassignment target could no longer take the work (before the move, or
+// part-way through it), the rest was left unassigned — reported, with how many
+// tasks went where, so the admin knows whether only part was reassigned.
 async function fallbackOf(opRef) {
   const op = (await opRef.get()).data() || {};
-  return op.reassignFallback ? { reassignFallback: op.reassignFallback } : {};
+  const summary = reassignmentSummary(op);
+  return {
+    ...(op.reassignFallback ? { reassignFallback: op.reassignFallback } : {}),
+    ...(summary ? { reassignment: summary } : {}),
+  };
 }
 
 exports.removeUser = onCall({ memory: "256MiB", timeoutSeconds: 120 }, async (req) => {
