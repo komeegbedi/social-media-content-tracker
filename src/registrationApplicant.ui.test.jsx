@@ -7,6 +7,7 @@
    • turns the button on by itself when the date passes while the screen is open.
    And the content editor (?compose / ?edit) renders nothing for a non-admin.
    Run: npm run test:ui */
+import { StrictMode } from "react";
 import { describe, test, expect, vi } from "vitest";
 import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
@@ -113,5 +114,67 @@ describe("the content editor (?compose / ?edit) for a non-admin", () => {
     a.unmount();
     inRouter(<TaskEditorOverlay {...common} isAdmin editTask="new" />);
     expect(screen.getAllByRole("dialog").length).toBeGreaterThan(0);
+  });
+});
+
+/* main.jsx renders the app inside <React.StrictMode>, which mounts, unmounts and
+   mounts every component again in development. The screen must still finish a request. */
+describe("the rejected-application screen under React.StrictMode", () => {
+  const strict = (ui) => render(<StrictMode>{ui}</StrictMode>);
+
+  test("success: the busy state clears and the success message shows", async () => {
+    const d = deferred();
+    const request = vi.fn(() => d.promise);
+    strict(<Rejected profile={profile()} request={request} now={() => AFTER + 1} />);
+    fireEvent.click(screen.getByRole("button", { name: "Request review again" }));
+    expect(screen.getByRole("button", { name: "Sending…" })).toBeDisabled();
+    await act(async () => { d.resolve({ data: { ok: true } }); await d.promise; });
+    expect(await screen.findByRole("status")).toHaveTextContent(/Request sent/);
+    expect(screen.queryByRole("button", { name: "Sending…" })).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  test("failure shows the message in words; retry works and then succeeds", async () => {
+    const first = deferred();
+    const request = vi.fn()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => Promise.resolve({ data: { ok: true } }));
+    strict(<Rejected profile={profile()} request={request} now={() => AFTER + 1} />);
+    fireEvent.click(screen.getByRole("button", { name: "Request review again" }));
+    await act(async () => { first.reject(Object.assign(new Error("internal stack text"), { code: "functions/internal" })); await first.promise.catch(() => {}); });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't send your request. Please try again.");
+    expect(screen.queryByText(/internal stack text/)).toBeNull();
+    const retry = screen.getByRole("button", { name: "Request review again" });
+    expect(retry).toBeEnabled();
+    fireEvent.click(retry);
+    expect(await screen.findByRole("status")).toHaveTextContent(/Request sent/);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  test("pressing twice while a request is in flight sends one request", async () => {
+    const d = deferred();
+    const request = vi.fn(() => d.promise);
+    strict(<Rejected profile={profile()} request={request} now={() => AFTER + 1} />);
+    const btn = screen.getByRole("button", { name: "Request review again" });
+    fireEvent.click(btn);
+    fireEvent.click(btn);
+    expect(request).toHaveBeenCalledTimes(1);
+    await act(async () => { d.resolve({ data: { ok: true } }); await d.promise; });
+    expect(await screen.findByRole("status")).toHaveTextContent(/Request sent/);
+  });
+
+  test("leaving the screen while the request is in flight: the late reply is ignored", async () => {
+    const d = deferred();
+    const request = vi.fn(() => d.promise);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { unmount } = strict(<Rejected profile={profile()} request={request} now={() => AFTER + 1} />);
+    fireEvent.click(screen.getByRole("button", { name: "Request review again" }));
+    unmount();
+    await act(async () => { d.resolve({ data: { ok: true } }); await d.promise; });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(errors).not.toHaveBeenCalled();
+    errors.mockRestore();
   });
 });

@@ -145,8 +145,20 @@ test("reject and block: still-pending check, tombstone, Auth disabled, removal +
   assert.deepEqual(ids, ["registration_blocked_p1_1", "remove_p1"]);
   const blockAudit = await get("auditEvents/registration_blocked_p1_1");
   assert.equal(blockAudit.privateNote, "Spam account.");
-  assert.equal(blockAudit.authAccountDisabled, true);
+  // The decision record states only what its transaction committed: the decision and
+  // the restricted profile. It never claims sign-in was disabled (that happens later).
+  assert.equal(blockAudit.decision, "reject_and_block");
+  assert.equal(blockAudit.profileRestricted, true);
+  assert.equal(blockAudit.removalStatus, "started");
+  assert.equal(blockAudit.authAccountDisabled, undefined);
   assert.equal(blockAudit.authAccountPreserved, undefined);
+  // The completion record, written after the disable succeeded, confirms it.
+  const done = await get("auditEvents/remove_p1");
+  assert.equal(done.authAccountDisabled, true);
+  assert.ok(done.authDisabledAt);
+  assert.equal(done.reason, "registration_blocked");
+  assert.equal(done.removedBy, "admin1");
+  assert.equal(p.removalState, "done");
   const again = await reg.rejectRegistrationCore({ database: db, callerUid: "admin1", data: { targetUid: "p1", mode: "block" }, deps: { disableAuthUser: auth.fn } });
   assert.equal(again.ok, true);
   assert.equal((await auditsFor("p1")).length, 2);
@@ -165,7 +177,10 @@ test("reject and block: a crash after the decision resumes on retry and finishes
   assert.equal(r.resumed, true);
   assert.equal(r.phase, "done");
   assert.equal((await get("adminOps/remove_p1")).phase, "done");
-  assert.equal((await auditsFor("p1")).length, 2);
+  // decision + completion, and ONE record of the interrupted step (the crash came
+  // after the disable, before the phase was saved, so the step is "validating").
+  const ids = (await auditsFor("p1")).map((a) => a.id).sort();
+  assert.deepEqual(ids, ["registration_blocked_p1_1", "remove_p1", "remove_p1_incomplete_validating"]);
 });
 
 test("review again: refused before the cooldown, then back to pending with no privileges; history kept; duplicates ignored", async () => {

@@ -48,7 +48,8 @@ const err = (code, message, details) => new HttpsError(code, message, details);
 
 /* Lifecycle fields only the server writes (firestore.rules keeps clients off them). */
 const LIFECYCLE_FIELDS = ["applicationRound", "rejectedAt", "rejectedBy", "reapplyAfter", "rejectionMessage",
-  "previouslyRejectedAt", "pendingSource", "reappliedAt", "reconsideredAt", "reconsideredBy"];
+  "previouslyRejectedAt", "pendingSource", "reappliedAt", "reconsideredAt", "reconsideredBy",
+  "removalState", "removalFailedPhase"];
 
 /* What a pending profile may be turned into is decided from its CURRENT state.
    Returns null when the target is a pending application, else the refusal. */
@@ -72,6 +73,15 @@ function cleanText(v, max, label) {
   if (t.length > max) throw err("invalid-argument", `${label} must be ${max} characters or fewer.`);
   return t;
 }
+// The application round a decision screen captured when it opened (optional; older
+// clients omit it → null, not checked).
+function cleanRound(v) {
+  if (v == null) return null;
+  if (!(Number.isInteger(v) && v >= 1 && v <= 10000)) throw err("invalid-argument", "Unknown application round.");
+  return v;
+}
+const STALE_ROUND = "This person asked for another review after you opened this page. Refresh, then decide again.";
+
 function cleanUid(v) {
   const s = typeof v === "string" ? v.trim() : "";
   if (!s || s.length > 128 || s.includes("/")) throw err("invalid-argument", "No valid account was specified.");
@@ -89,15 +99,11 @@ async function rejectRegistrationCore({ database = db, callerUid, data = {}, now
   if (!mode) throw err("invalid-argument", "Unknown decision.");
   const applicantMessage = cleanText(data.applicantMessage, MESSAGE_MAX, "The message to the applicant");
   const privateNote = cleanText(data.privateNote, NOTE_MAX, "The private note");
-  // The application round the admin was looking at (optional; older clients omit it).
-  // A person who asked for another review since the page loaded is not decided on
-  // from the stale view.
-  const expectedRound = data.expectedRound == null ? null : data.expectedRound;
-  if (expectedRound !== null && !(Number.isInteger(expectedRound) && expectedRound >= 1 && expectedRound <= 10000))
-    throw err("invalid-argument", "Unknown application round.");
+  // The application round the admin was looking at. A person who asked for another
+  // review since the page loaded is not decided on from the stale view.
+  const expectedRound = cleanRound(data.expectedRound);
   if (targetUid === callerUid) throw err("failed-precondition", "You can't reject your own account.");
   const staleRound = (target) => expectedRound !== null && roundOf(target) !== expectedRound;
-  const STALE_ROUND = "This person asked for another review after you opened this page. Refresh, then decide again.";
   const callerRef = database.doc(`users/${callerUid}`);
   const targetRef = database.doc(`users/${targetUid}`);
 
@@ -107,9 +113,12 @@ async function rejectRegistrationCore({ database = db, callerUid, data = {}, now
       const caller = cs.exists ? cs.data() : null;
       if (!isActiveAdmin(caller)) throw err("permission-denied", "Only an active admin can review registrations.");
       const target = ts.exists ? ts.data() : null;
-      // Idempotent retry: this exact application round is already rejected.
-      if (target && target.status === "rejected" && target.disabled !== true)
+      // Idempotent retry: this exact application round is already rejected. A LATER
+      // round that was rejected is a different decision: refused as stale.
+      if (target && target.status === "rejected" && target.disabled !== true) {
+        if (staleRound(target)) throw err("failed-precondition", STALE_ROUND);
         return { ok: true, alreadyRejected: true, reapplyAfter: millisOf(target.reapplyAfter) };
+      }
       const issue = pendingTargetIssue(target);
       if (issue) throw err(issue[0], issue[1]);
       if (staleRound(target)) throw err("failed-precondition", STALE_ROUND);
@@ -153,14 +162,21 @@ async function rejectRegistrationCore({ database = db, callerUid, data = {}, now
     const round = roundOf(target);
     tx.set(targetRef, buildTombstonePatch(callerUid), { merge: true });
     tx.create(opRef, {
-      type: "user_removal", reason: "registration_blocked", targetUid, targetName: target.name || "",
+      type: "user_removal", reason: "registration_blocked", targetUid, targetName: target.name || "", round,
       requestedBy: callerUid, policy: { mode: "unassign" }, resolvedTargetName: null, phase: "validating",
       createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
     });
+    // The DECISION, and only what this transaction commits: the profile is restricted
+    // (tombstoned) now. Disabling sign-in and the rest of the removal happen after
+    // the commit; their completion is recorded by auditEvents/remove_{uid}
+    // (user_removed, authAccountDisabled confirmed) and a failure by
+    // remove_{uid}_incomplete_{phase}.
     tx.create(database.doc(`auditEvents/registration_blocked_${targetUid}_${round}`), {
       type: "registration_rejected", targetUid, targetName: target.name || "", round,
       decidedBy: callerUid, decidedByName: caller.name || "", blocked: true,
-      applicantMessage: "", privateNote, authAccountDisabled: true, restorationAvailable: false,
+      decision: "reject_and_block", profileRestricted: true,
+      removalOpId: removalOpId(targetUid), removalStatus: "started",
+      applicantMessage: "", privateNote, restorationAvailable: false,
       at: FieldValue.serverTimestamp(),
     });
     return { resume: false, targetName: target.name || "" };
@@ -205,6 +221,7 @@ async function requestRegistrationReviewCore({ database = db, uid, now = () => D
 /* ---- an admin returns a rejected application to the queue (no cooldown) ---- */
 async function reconsiderRegistrationCore({ database = db, callerUid, data = {} }) {
   const targetUid = cleanUid(data.targetUid);
+  const expectedRound = cleanRound(data.expectedRound);
   const callerRef = database.doc(`users/${callerUid}`);
   const ref = database.doc(`users/${targetUid}`);
   return database.runTransaction(async (tx) => {
@@ -214,8 +231,17 @@ async function reconsiderRegistrationCore({ database = db, callerUid, data = {} 
     const p = ts.exists ? ts.data() : null;
     if (!p) throw err("not-found", "That registration no longer exists.");
     if (p.disabled === true || p.status === "removed") throw err("failed-precondition", "This account has been removed and can't be reconsidered.");
-    if (p.status === "pending") return { ok: true, alreadyPending: true };
+    // Already back in the queue: the round right after the one the admin saw (this
+    // decision's retry, another admin's, or the person's own request) is the outcome
+    // asked for — nothing to write. Any other round is a different application.
+    if (p.status === "pending") {
+      if (expectedRound !== null && roundOf(p) !== expectedRound + 1)
+        throw err("failed-precondition", "This application has changed since you opened this page. Refresh, then decide again.");
+      return { ok: true, alreadyPending: true };
+    }
     if (p.status !== "rejected") throw err("failed-precondition", "This application isn't rejected.");
+    if (expectedRound !== null && roundOf(p) !== expectedRound)
+      throw err("failed-precondition", "This application was reviewed again and rejected after you opened this page. Refresh, then decide again.");
     const round = roundOf(p) + 1;
     tx.update(ref, {
       ...NO_PRIVILEGES,

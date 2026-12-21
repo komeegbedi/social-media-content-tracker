@@ -1022,3 +1022,15 @@ test("registration: a rejected applicant can't change their own decision or read
   await assertFails(getDoc(doc(as("rej"), "users", "member")));
   await assertFails(deleteDoc(self));
 });
+
+test("removal progress (removalState) is written only by the server's removal saga", async () => {
+  await seed("users", "gone", { name: "Gus Gone", role: "member", status: "removed", disabled: true, removalState: "failed", removalFailedPhase: "validating" });
+  const gone = doc(as("admin"), "users", "gone");
+  await assertFails(updateDoc(gone, { removalState: "done" }));               // can't hide an unfinished removal
+  await assertFails(updateDoc(gone, { removalFailedPhase: deleteField() }));
+  await assertFails(updateDoc(doc(as("admin"), "users", "member"), { removalState: "in_progress" }));
+  const base = { name: "New Person", email: "new@example.test", role: "member", status: "pending" };
+  await assertFails(setDoc(doc(as("fresh3"), "users", "fresh3"), { ...base, removalState: "done" }));
+  await assertSucceeds(setDoc(doc(as("fresh3"), "users", "fresh3"), base));
+  await assertSucceeds(updateDoc(doc(as("admin"), "users", "member"), { lead: true }));   // other admin edits still work
+});

@@ -169,6 +169,7 @@ reports drift (read-only unless `--apply`).
 
 **Verified safeguards**
 - The only declared secret is `RESEND_API_KEY` (`defineSecret`), bound to the email-sending functions.
+- Audit events state only what has happened: a decision record states what its transaction committed; external effects (Auth disabling) are recorded as done only after they succeed; a resuming admin is recorded separately from the decision maker; a failed removal step is recorded with an error code, never the error text.
 - Identity comes from `request.auth.uid` and server data, not client-supplied uids or names. Admin decisions on a person (`removeUser` with `expectedStatus`, `rejectRegistration`, `reconsiderRegistration`) re-read the target in the deciding transaction and refuse stale requests. `bulkAssign` re-resolves crew; `adminOverrideStatus` stamps the actor and a server timestamp and requires a reason.
 - Idempotency:
   - deterministic ids and `create()` for audit events;
@@ -330,7 +331,7 @@ cell is covered by an existing test; a cell the code doesn't meet is a finding.
 | Update own `notifPrefs` / `appearance` | D | A | A | A | A | A | A | A | A* |
 | Change privilege fields | D | D | D | D | D | D | A | A | D |
 | Delete a profile (client) | D | D | D | D | D | D | D | D | D |
-| Write registration lifecycle fields, or move a profile into or out of `rejected` (client) | D | D | D | D | D | D | D | D | D |
+| Write registration lifecycle fields or `removalState`, or move a profile into or out of `rejected` (client) | D | D | D | D | D | D | D | D | D |
 | Write server-owned collections | D | D | D | D | D | D | D | D | D |
 
 \*One of the self-service exceptions listed in §2.
@@ -355,10 +356,10 @@ A `rejected` applicant has the same access as the Pending column.
 | Callable | Allowed | Must deny |
 |---|---|---|
 | `adminOverrideStatus` | active admin, non-empty reason, task not trashed | non-admin, disabled, missing reason, trashed task |
-| `removeUser` | active admin | self, the last active admin, non-admin, disabled; target whose status no longer matches `expectedStatus` |
-| `rejectRegistration` (reject or block) | active admin, target still pending | self, admin target, non-admin, disabled; target already approved, removed or disabled; block of a non-pending target |
+| `removeUser` | active admin | self, the last active admin, non-admin, disabled; target whose status no longer matches `expectedStatus`; `resumeOnly` with no unfinished removal (never starts one) |
+| `rejectRegistration` (reject or block) | active admin, target still pending, matching `expectedRound` | self, admin target, non-admin, disabled; target already approved, removed or disabled; block of a non-pending target; a different application round (including on a retry) |
 | `requestRegistrationReview` | the rejected applicant, after the cooldown | before the cooldown; pending, approved, removed or disabled profiles; another person's account |
-| `reconsiderRegistration` | active admin, target rejected | non-admin, disabled; target not rejected |
+| `reconsiderRegistration` | active admin, target rejected on `expectedRound` | non-admin, disabled; target not rejected; a different application round |
 | `bulkAssign` | active admin | inactive, QA or ambiguous names; client-supplied foreign uids |
 | `submitQuizAttempt`, `completeLesson`, `finishCourse`, `requestQuizAttempt` | approved learner on a visible course | pending, disabled, unpublished or hidden course (non-editor); submit: over the limit or prerequisites unmet; request: attempts remaining or already passed |
 | `grantQuizAttempts`, `quizAttemptStatus`, `checkCoursePrerequisites`, `fetchVideoMetadata`, `fetchLinkMetadata` | active admin or approved `academyEditor` | learners, disabled; private-network URLs (link fetch) |

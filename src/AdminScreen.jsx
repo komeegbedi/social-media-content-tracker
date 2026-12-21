@@ -33,7 +33,7 @@ import { formatDateTime, formatRelativeDays, formatRelativeShort } from "./dateF
 import { centeredScrollTarget } from "./rtlScroll.js";
 import { useNav } from "./navHooks.js";
 import { learnManagePath } from "./nav.js";
-import { REAPPLY_COOLDOWN_DAYS } from "./registration.js";
+import { REAPPLY_COOLDOWN_DAYS, applicationRoundOf, unfinishedRemovalOf } from "./registration.js";
 
 // Admin content-card kebab actions live in a pure module (adminActions.js) so the
 // "no one-click mark-posted shortcut" invariant is unit-testable.
@@ -250,9 +250,9 @@ function EventSeriesEditor({ doc: d, onSave, onClose }) {
   );
 }
 
-export default function Admin({ me, users, tasks, trashed = [], teamUsers, issues, eventSeries, secReq, focusUser, onEditUser, onEditTask, onRejectApplication, onBlockApplication, onReconsiderApplication, onRemoveUser, onDeleteTask, onRestoreTask, onDuplicateTask, onOpenTask, onAutoAll, onAutoOne, onImport, onResolveIssue, onAssignSuggested, onNewForEvent }) {
+export default function Admin({ me, users, tasks, trashed = [], teamUsers, issues, eventSeries, secReq, focusUser, onEditUser, onEditTask, onRejectApplication, onBlockApplication, onReconsiderApplication, onFinishRemoval, onRemoveUser, onDeleteTask, onRestoreTask, onDuplicateTask, onOpenTask, onAutoAll, onAutoOne, onImport, onResolveIssue, onAssignSuggested, onNewForEvent }) {
   // Registration decisions (all server callables; each throws its failure in words).
-  const reg = { reject: onRejectApplication, block: onBlockApplication, reconsider: onReconsiderApplication };
+  const reg = { reject: onRejectApplication, block: onBlockApplication, reconsider: onReconsiderApplication, finishRemoval: onFinishRemoval };
   // Start on the requested section (deep-link / notification) so we never flash
   // "Overview" before switching — that intermediate render looked jumpy.
   const [sec, setSec] = useState(() => secReq?.sec || "overview");
@@ -686,7 +686,9 @@ function TrashRow({ r, onRestoreTask }) {
      ask again after the waiting period) · Reject and block (destructive: the
      account is removed and can't sign in again; needs an explicit confirmation). */
 function PendingRow({ u, tasks, focus, onReview, reg, onAssignSuggested }) {
-  const [confirm, setConfirm] = useState(null);   // null | "reject" | "block"
+  // null | { kind: "reject" | "block", round }: the application round is captured when the
+  // dialog opens, so the decision stays about that round even if the row updates meanwhile.
+  const [confirm, setConfirm] = useState(null);
   // Arrived from a "waiting for approval" notification (…&user=<id>): scroll this
   // exact person into view and flash them once so they're impossible to miss.
   const rowRef = useRef(null);
@@ -712,11 +714,11 @@ function PendingRow({ u, tasks, focus, onReview, reg, onAssignSuggested }) {
       <button className="sb-btn green compact" onClick={onReview}>Review</button>
       <KebabMenu items={[
         { label:"Review & approve", onClick:onReview },
-        { label:"Reject application", onClick:()=>setConfirm("reject") },
-        { label:"Reject and block", danger:true, onClick:()=>setConfirm("block") },
+        { label:"Reject application", onClick:()=>setConfirm({ kind:"reject", round: applicationRoundOf(u) }) },
+        { label:"Reject and block", danger:true, onClick:()=>setConfirm({ kind:"block", round: applicationRoundOf(u) }) },
       ]} />
-      {confirm==="reject" && <RejectApplicationDialog user={u} onConfirm={(opts)=>reg.reject(u, opts)} onClose={()=>setConfirm(null)} />}
-      {confirm==="block" && <BlockApplicationDialog user={u} onConfirm={(opts)=>reg.block(u, opts)} onClose={()=>setConfirm(null)} />}
+      {confirm && confirm.kind==="reject" && <RejectApplicationDialog user={u} onConfirm={(opts)=>reg.reject(u, { ...opts, expectedRound: confirm.round })} onClose={()=>setConfirm(null)} />}
+      {confirm && confirm.kind==="block" && <BlockApplicationDialog user={u} onConfirm={(opts)=>reg.block(u, { ...opts, expectedRound: confirm.round })} onClose={()=>setConfirm(null)} />}
     </div>
   );
 }
@@ -784,6 +786,34 @@ export function BlockApplicationDialog({ user, onConfirm, onClose }) {
 
 /* Rejected applications: who, when, and when they may ask again. "Return to
    review queue" reconsiders now, without waiting for the applicant. */
+/* Removals and registration blocks that stopped part-way (sign-in not yet turned off,
+   devices or tasks not yet released, or the record not yet written). The account is
+   already restricted; "Finish removal" continues from where it stopped — nothing done
+   is repeated and the original decision and decision maker are kept. */
+function UnfinishedRemovals({ users, reg }) {
+  const [target, setTarget] = useState(null);
+  return <>
+    <div className="sb-shead sb-shead-strong"><h2>Unfinished removals</h2><span className="sb-tag">{users.length}</span></div>
+    <div className="sb-prowlist" style={{marginBottom:18}}>
+      {users.map(u => { const r = unfinishedRemovalOf(u); return (
+        <div key={u.id} className="sb-prow">
+          <span className="sb-av" style={{width:38,height:38,fontSize:13}}>{initials(u.name)}</span>
+          <div className="sb-prow-main">
+            <div className="sb-prow-name"><bdi>{u.name}</bdi></div>
+            <div className="sb-prow-sub">{r.failed ? `Stopped while ${r.step || "finishing the removal"}.` : "Started but not finished (it may still be running)."}</div>
+          </div>
+          <button className="sb-btn ghost compact" onClick={()=>setTarget(u)}>Finish removal</button>
+        </div>
+      ); })}
+    </div>
+    {target && <ConfirmDialog tone="warning" danger={false}
+      title={`Finish removing ${target.name}?`}
+      body="Their account is already restricted. This continues from where the removal stopped: sign-in is turned off, their devices are signed out of notifications, their open tasks are released and the removal is recorded. Steps already done aren't repeated."
+      cancelLabel="Cancel" confirmLabel="Finish removal" busyLabel="Finishing…"
+      onConfirm={()=>reg.finishRemoval(target)} onClose={()=>setTarget(null)} />}
+  </>;
+}
+
 function RejectedApplications({ users, reg }) {
   const [target, setTarget] = useState(null);
   const when = (v) => { const ms = v && typeof v.toMillis === "function" ? v.toMillis() : v && typeof v.seconds === "number" ? v.seconds * 1000 : null; return ms == null ? "" : formatDateTime(ms); };
@@ -797,15 +827,15 @@ function RejectedApplications({ users, reg }) {
             <div className="sb-prow-name"><bdi>{u.name}</bdi></div>
             <div className="sb-prow-sub"><bdi>{u.email}</bdi>{when(u.rejectedAt) ? ` · Rejected ${when(u.rejectedAt)}` : ""}{when(u.reapplyAfter) ? ` · Can ask again after ${when(u.reapplyAfter)}` : ""}</div>
           </div>
-          <button className="sb-btn ghost compact" onClick={()=>setTarget(u)}>Return to review queue</button>
+          <button className="sb-btn ghost compact" onClick={()=>setTarget({ user: u, round: applicationRoundOf(u) })}>Return to review queue</button>
         </div>
       ))}
     </div>
     {target && <ConfirmDialog tone="neutral" danger={false}
-      title={`Return ${target.name} to the review queue?`}
+      title={`Return ${target.user.name} to the review queue?`}
       body="Their application goes back to Waiting for approval, without waiting for them to ask."
       cancelLabel="Cancel" confirmLabel="Return to queue" busyLabel="Returning…"
-      onConfirm={()=>reg.reconsider(target)} onClose={()=>setTarget(null)} />}
+      onConfirm={()=>reg.reconsider(target.user, { expectedRound: target.round })} onClose={()=>setTarget(null)} />}
   </>;
 }
 
@@ -861,6 +891,7 @@ export function AdminPeople({ users, tasks, focusUser, onEditUser, reg, onRemove
 
   const pending = users.filter(u => u.status === "pending");
   const rejected = users.filter(u => u.status === "rejected" && u.disabled !== true);
+  const unfinished = users.filter(u => unfinishedRemovalOf(u));
   const allApproved = users.filter(u => u.status === "approved" || u.role === "admin");
   let team = searching ? searchPeople(allApproved, q) : applyPeopleFilter(allApproved, filter);
   if (pushFilter !== "all") team = team.filter(u => pushFilter === "on"
@@ -872,6 +903,7 @@ export function AdminPeople({ users, tasks, focusUser, onEditUser, reg, onRemove
 
   return (
     <>
+      {unfinished.length>0 && reg && reg.finishRemoval && <UnfinishedRemovals users={unfinished} reg={reg} />}
       {/* Pending approvals — its own clear section, compact rows */}
       {pending.length>0 && <>
         <div className="sb-shead sb-shead-strong"><h2>Waiting for approval</h2><span className="sb-tag">{pending.length}</span></div>

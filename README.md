@@ -297,8 +297,9 @@ A profile is `pending`, `approved`, `rejected` or `removed`.
 - **Reject application** is the normal "no". The person can still sign in, sees a screen saying their application wasn't approved (with an optional message from the team), and can **Request review again** after a cooldown (7 days by default). Admins can add a private note that the applicant never sees, and can **Return to review queue** at any time.
 - **Reject and block** is the permanent option, behind an explicit confirmation: the account is removed and its sign-in disabled through the normal removal process, and it can't apply again.
 - **Remove** (for approved members) is unchanged.
+- **Unfinished removals.** If a removal or a block stops part-way (for example, sign-in couldn't be turned off), the account is already restricted and appears under **Admin → People → Unfinished removals**. **Finish removal** continues from where it stopped; steps already done aren't repeated, and the record keeps the admin who made the decision.
 
-Decisions are made by Cloud Functions (`functions/registration.js`, `removeUser`) in transactions that refuse a stale decision, for example rejecting someone another admin has just approved. Each writes an audit event. A request for another review notifies admins once.
+Decisions are made by Cloud Functions (`functions/registration.js`, `removeUser`) and, for approval, a client transaction; each refuses a stale decision, for example rejecting someone another admin has just approved, or approving an application that has since been rejected and resubmitted. Each writes an audit event. A request for another review notifies admins once.
 
 ### Production workflow authorization (the assigned team)
 

@@ -60,3 +60,21 @@ test("errors are shown in words, never as raw error text", () => {
   assert.equal(userSaveErrorText({ code: "internal", message: "stack trace here" }), "Couldn't save. Your changes are still here: try again.");
   assert.match(userSaveErrorText({ code: "conflict", message: "Someone else changed this person's details while you were editing." }), /Someone else/);
 });
+
+test("an approval is only for the application round the editor was opened on", () => {
+  const base = userForm({ name: "Nia", status: "pending" });
+  const payload = { ...base, skills: ["edit"], location: ["479"] };
+  // Same round (legacy profile without a round is round 1): approved.
+  assert.equal(planUserSave({ current: { name: "Nia", status: "pending" }, baseline: base, payload, approve: true, expectedRound: 1 }).ok, true);
+  assert.equal(planUserSave({ current: { name: "Nia", status: "pending", applicationRound: 3 }, baseline: base, payload, approve: true, expectedRound: 3 }).ok, true);
+  // Rejected and applied again since the editor opened: refused, nothing to write.
+  const stale = planUserSave({ current: { name: "Nia", status: "pending", applicationRound: 2 }, baseline: base, payload, approve: true, expectedRound: 1 });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.code, "stale-round");
+  assert.equal(userSaveErrorText(Object.assign(new Error(stale.message), { code: stale.code })), stale.message);
+  // An ordinary edit (not an approval), or an older caller without a round: not checked.
+  assert.equal(planUserSave({ current: { name: "Nia", status: "pending", applicationRound: 2 }, baseline: base, payload, expectedRound: 1 }).ok, true);
+  assert.equal(planUserSave({ current: { name: "Nia", status: "pending", applicationRound: 2 }, baseline: base, payload, approve: true }).ok, true);
+  // The status checks still come first: a rejected profile isn't "pending".
+  assert.equal(planUserSave({ current: { name: "Nia", status: "rejected", applicationRound: 1 }, baseline: base, payload, approve: true, expectedRound: 1 }).code, "not-pending");
+});
