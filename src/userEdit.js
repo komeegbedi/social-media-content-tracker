@@ -17,6 +17,7 @@
        lose admin access. */
 import { userDepartments, QA_DEPARTMENT } from "./data.js";
 import { deepEqual } from "./taskEdit.js";
+import { applicationRoundOf } from "./registration.js";
 
 export const USER_FORM_FIELDS = ["name", "role", "qa", "lead", "captions", "academyEditor", "skills", "location",
   "departments", "available", "deprioritize", "limited", "manualSchedule"];
@@ -51,8 +52,11 @@ export function changedUserFields(baseline, payload) {
 const isActiveAdmin = (u) => u && u.role === "admin" && u.disabled !== true && u.status === "approved";
 
 /* → { ok:true, patch } (patch may be {} = nothing to write) | { ok:false, code, message, fields? }
-   `approve`: this save approves a pending profile. `activeAdmins`: active admins right now. */
-export function planUserSave({ current, baseline, payload, approve = false, activeAdmins = Infinity }) {
+   `approve`: this save approves a pending profile. `activeAdmins`: active admins right now.
+   `expectedRound`: the application round when the editor opened (null = not checked). An
+   approval meant for that round is refused if the person has since been rejected and
+   applied again, even though they are pending once more. */
+export function planUserSave({ current, baseline, payload, approve = false, activeAdmins = Infinity, expectedRound = null }) {
   if (!current) return { ok: false, code: "not-found", message: "This person's account no longer exists." };
   if (current.status === "removed" || current.disabled === true)
     return { ok: false, code: "removed", message: "This person has been removed from the team, so their details can't be changed." };
@@ -60,6 +64,9 @@ export function planUserSave({ current, baseline, payload, approve = false, acti
     return current.status === "approved"
       ? { ok: false, code: "already", message: "Someone else has already approved this person. Reopen their details to see the current settings." }
       : { ok: false, code: "not-pending", message: "This person is no longer waiting for approval." };
+  if (approve && expectedRound != null && applicationRoundOf(current) !== expectedRound)
+    return { ok: false, code: "stale-round",
+      message: "This application changed while you had it open: it was turned down and the person has asked for another review. Nothing was saved. Close and reopen their details to review the current application." };
   const patch = changedUserFields(baseline, payload);
   const now = userForm(current);
   const clashes = Object.keys(patch).filter((k) => !deepEqual(now[k], baseline[k]));
@@ -78,7 +85,7 @@ export function planUserSave({ current, baseline, payload, approve = false, acti
 // A save failure in words for the editor (never a raw error).
 export function userSaveErrorText(e) {
   const code = String((e && e.code) || "");
-  if (["not-found", "removed", "already", "not-pending", "conflict", "last-admin"].includes(code) && e.message) return e.message;
+  if (["not-found", "removed", "already", "not-pending", "stale-round", "conflict", "last-admin"].includes(code) && e.message) return e.message;
   if (code.includes("permission-denied")) return "You don't have permission to change this person's details. Your changes are still here.";
   if (code.includes("unavailable") || code.includes("deadline-exceeded"))
     return "Couldn't reach the server, so nothing was saved. Your changes are still here: check your connection and try again.";

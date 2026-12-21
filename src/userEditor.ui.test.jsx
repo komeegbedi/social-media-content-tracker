@@ -4,6 +4,7 @@
    • The save sends the baseline (as opened) and the payload, so the parent can write only
      the changed fields and detect conflicts (src/userEdit.js).
    Run: npm run test:ui */
+import { useState } from "react";
 import { describe, test, expect, vi } from "vitest";
 import { render, screen, fireEvent, act } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
@@ -13,6 +14,7 @@ vi.mock("firebase/firestore", async (orig) => ({ ...(await orig()), onSnapshot: 
 vi.mock("./push", () => ({ pushState: () => "unsupported", enablePush: vi.fn(), listenForeground: () => () => {}, refreshPushToken: vi.fn() }));
 
 import { UserEditor } from "./App.jsx";
+import { planUserSave, userSaveErrorText } from "./userEdit.js";
 
 const PENDING = { id: "u-new", name: "Nia New", email: "nia@example.test", status: "pending", role: "member" };
 const MEMBER = { id: "u-mel", name: "Mel Member", email: "mel@example.test", status: "approved", role: "member", skills: ["edit"], location: ["479"], departments: ["Video"] };
@@ -58,5 +60,52 @@ describe("UserEditor", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Save changes" })); });
     expect(screen.getByRole("alert").textContent).toMatch(/Someone else changed this person's details/);
     expect(onSave.mock.calls[0][0].payload.lead).toBe(true);
+  });
+});
+
+/* An approval is for the application round the editor was opened on (src/userEdit.js). */
+describe("UserEditor and the application round", () => {
+  function showHeld(initial, props) {
+    const held = {};
+    function Holder() { const [u, setU] = useState(initial); held.set = setU; return <UserEditor user={u} onClose={vi.fn()} {...props} />; }
+    const router = createMemoryRouter([{ path: "*", element: <Holder /> }], { initialEntries: ["/admin"] });
+    render(<RouterProvider router={router} />);
+    return held;
+  }
+  const fillAndApprove = async () => {
+    fireEvent.click(screen.getByRole("button", { name: /^Edit/ }));
+    fireEvent.click(screen.getByRole("button", { name: "479" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /Approve/ })); });
+  };
+
+  test("the round captured on opening is sent, even if the profile updates while the editor is open", async () => {
+    const onApprove = vi.fn(async () => {});
+    const held = showHeld({ ...PENDING, applicationRound: 1 }, { onApprove, onSave: vi.fn() });
+    act(() => held.set({ ...PENDING, applicationRound: 2, pendingSource: "reapplication" }));
+    await fillAndApprove();
+    expect(onApprove.mock.calls[0][0].expectedRound).toBe(1);
+  });
+
+  test("a legacy profile (no round) is round 1", async () => {
+    const onApprove = vi.fn(async () => {});
+    showHeld(PENDING, { onApprove, onSave: vi.fn() });
+    await fillAndApprove();
+    expect(onApprove.mock.calls[0][0].expectedRound).toBe(1);
+  });
+
+  test("a stale approval is refused with a clear message and the admin's input is kept", async () => {
+    // The parent's transaction, with the real planner, against a profile now on round 2.
+    const current = { ...PENDING, applicationRound: 2, pendingSource: "reapplication" };
+    const onApprove = vi.fn(async ({ baseline, payload, expectedRound }) => {
+      const plan = planUserSave({ current, baseline, payload, approve: true, expectedRound });
+      if (!plan.ok) throw Object.assign(new Error(plan.message), { code: plan.code });
+    });
+    showHeld({ ...PENDING, applicationRound: 1 }, { onApprove, onSave: vi.fn() });
+    await fillAndApprove();
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toBe(userSaveErrorText(Object.assign(new Error(planUserSave({ current, baseline: {}, payload: {}, approve: true, expectedRound: 1 }).message), { code: "stale-round" })));
+    expect(alert.textContent).toMatch(/asked for another review/);
+    expect(screen.getByRole("button", { name: "479" }).getAttribute("aria-pressed")).toBe("true");   // input kept
+    expect(screen.getByRole("button", { name: /Approve/ }).disabled).toBe(false);
   });
 });

@@ -337,12 +337,14 @@ service cloud.firestore {
         && !request.resource.data.keys().hasAny(registrationLifecycleFields());
 
       // Registration decisions (reject, block, review again, reconsider) are made only
-      // by callables (functions/registration.js), in transactions with an audit event.
+      // by callables (functions/registration.js), in transactions with an audit event,
+      // and a removal's progress marker (removalState) only by the removal saga.
       // So no client — admin included — may write these fields, or move a profile
       // into or out of 'rejected'.
       function registrationLifecycleFields() {
         return ['applicationRound', 'rejectedAt', 'rejectedBy', 'reapplyAfter', 'rejectionMessage',
-                'previouslyRejectedAt', 'pendingSource', 'reappliedAt', 'reconsideredAt', 'reconsideredBy'];
+                'previouslyRejectedAt', 'pendingSource', 'reappliedAt', 'reconsideredAt', 'reconsideredBy',
+                'removalState', 'removalFailedPhase'];
       }
       function registrationDecisionUntouched() {
         return !request.resource.data.diff(resource.data).affectedKeys().hasAny(registrationLifecycleFields())

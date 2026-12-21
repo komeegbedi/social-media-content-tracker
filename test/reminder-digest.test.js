@@ -153,3 +153,79 @@ test("an item queued before roles were recorded (across the release) keeps the p
   await flushDigests({ byUid: people, send: s.send });
   assert.deepEqual(s.got, [["dg-5"]]);
 });
+
+/* ---- each queued reminder is checked on its own roles BEFORE one row per task is kept ---- */
+const sentRows = () => { const got = []; return { got, send: async ({ items }) => { got.push(items.map((i) => `${i.taskId}:${i.title}`)); return { status: "sent" }; } }; };
+const item = (taskId, title, roles) => ({ taskId, title, dueText: "due", ...(roles ? { roles } : {}) });
+
+test("same task, several reminder roles that all still apply: one digest row", async () => {
+  await task("dr-1", { owner: "Ada", ownerUid: "u1", assigneeUids: ["u1"] });
+  await enqueueDigestItem("u1", DAY, item("dr-1", "owner", ["owner"]));
+  await enqueueDigestItem("u1", DAY, item("dr-1", "crew", ["owner", "crew"]));
+  const s = sentRows();
+  await flushDigests({ byUid: people, send: s.send });
+  assert.deepEqual(s.got, [["dr-1:owner"]]);
+});
+
+test("the first reminder for a task no longer applies but a later one does: the task stays in the digest", async () => {
+  await task("dr-2", { owner: "Bo", ownerUid: "u2", assigneeUids: ["u2", "u1"] });          // u1 moved from owner to crew
+  await enqueueDigestItem("u1", DAY, item("dr-2", "first", ["owner"]));
+  await enqueueDigestItem("u1", DAY, item("dr-2", "second", ["crew"]));
+  const s = sentRows();
+  await flushDigests({ byUid: people, send: s.send });
+  assert.deepEqual(s.got, [["dr-2:second"]]);
+});
+
+test("only the later reminder no longer applies: the first one is the row", async () => {
+  await task("dr-3", { owner: "Bo", ownerUid: "u2", assigneeUids: ["u2", "u1"] });
+  await enqueueDigestItem("u1", DAY, item("dr-3", "first", ["crew"]));
+  await enqueueDigestItem("u1", DAY, item("dr-3", "second", ["owner"]));
+  const s = sentRows();
+  await flushDigests({ byUid: people, send: s.send });
+  assert.deepEqual(s.got, [["dr-3:first"]]);
+});
+
+test("no reminder for the task applies any more: nothing is sent", async () => {
+  await task("dr-4", { owner: "Bo", ownerUid: "u2", assigneeUids: ["u2"] });
+  await enqueueDigestItem("u1", DAY, item("dr-4", "first", ["owner"]));
+  await enqueueDigestItem("u1", DAY, item("dr-4", "second", ["crew"]));
+  const s = sentRows();
+  await flushDigests({ byUid: people, send: s.send });
+  assert.deepEqual(s.got, []);
+  assert.equal((await getDigest("u1")).note, "no-active-items");
+});
+
+test("duplicate reminders for one task: identical ones are stored once, near-identical ones give one row", async () => {
+  await task("dr-5", { owner: "Ada", ownerUid: "u1", assigneeUids: ["u1"] });
+  await enqueueDigestItem("u1", DAY, item("dr-5", "same", ["owner"]));
+  await enqueueDigestItem("u1", DAY, item("dr-5", "same", ["owner"]));
+  assert.equal((await getDigest("u1")).items.length, 1);
+  await enqueueDigestItem("u1", DAY, { ...item("dr-5", "same", ["owner"]), dueText: "due tomorrow" });
+  const s = sentRows();
+  await flushDigests({ byUid: people, send: s.send });
+  assert.deepEqual(s.got, [["dr-5:same"]]);
+});
+
+test("legacy (no roles) and current items mixed: legacy items keep the old rule; current items are checked", async () => {
+  await task("dr-6", { owner: "Bo", ownerUid: "u2", assigneeUids: ["u2"] });
+  await task("dr-7", { owner: "Bo", ownerUid: "u2", assigneeUids: ["u2"] });
+  await enqueueDigestItem("u1", DAY, item("dr-6", "current", ["owner"]));   // no longer u1's
+  await enqueueDigestItem("u1", DAY, item("dr-6", "legacy"));               // legacy: no assignment check
+  await enqueueDigestItem("u1", DAY, item("dr-7", "current", ["owner"]));   // no longer u1's, no legacy item
+  const s = sentRows();
+  await flushDigests({ byUid: people, send: s.send });
+  assert.deepEqual(s.got, [["dr-6:legacy"]]);
+});
+
+test("different tasks are judged independently", async () => {
+  await task("dr-8", { owner: "Ada", ownerUid: "u1", assigneeUids: ["u1"] });
+  await task("dr-9", { owner: "Bo", ownerUid: "u2", assigneeUids: ["u2"] });
+  await task("dr-10", { owner: "Bo", ownerUid: "u2", assigneeUids: ["u2", "u1"] });
+  await enqueueDigestItem("u1", DAY, item("dr-9", "gone", ["owner"]));
+  await enqueueDigestItem("u1", DAY, item("dr-8", "owner", ["owner"]));
+  await enqueueDigestItem("u1", DAY, item("dr-10", "crew", ["crew"]));
+  await enqueueDigestItem("u1", DAY, item("dr-9", "still gone", ["crew"]));
+  const s = sentRows();
+  await flushDigests({ byUid: people, send: s.send });
+  assert.deepEqual(s.got, [["dr-8:owner", "dr-10:crew"]]);
+});

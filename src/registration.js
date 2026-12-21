@@ -12,6 +12,15 @@ import { formatDateTime } from "./dateFormat.js";
    After a rejection the screen always shows the server's stored date. */
 export const REAPPLY_COOLDOWN_DAYS = 7;
 
+/* The application round a profile is on (functions/registration.js roundOf). A profile
+   from before rounds existed has none: it is round 1. A decision screen captures this
+   when it opens and sends it with the decision, so a decision meant for round N is
+   refused if the person has since been rejected and applied again (round N+1). */
+export function applicationRoundOf(profile) {
+  const r = profile && profile.applicationRound;
+  return Number.isInteger(r) && r >= 1 ? r : 1;
+}
+
 const millis = (v) => (v && typeof v.toMillis === "function" ? v.toMillis()
   : v && typeof v.seconds === "number" ? v.seconds * 1000
   : v instanceof Date ? v.getTime() : Number.isFinite(v) ? v : null);
@@ -38,7 +47,26 @@ const FALLBACK = {
   block: "Couldn't finish blocking this account. Try again — it continues from where it stopped.",
   reconsider: "Couldn't return this application to the review queue. Try again.",
   reapply: "Couldn't send your request. Please try again.",
+  finish: "Couldn't finish this removal. Try again — it continues from where it stopped.",
 };
+
+/* A removal (or a registration block) that stopped part-way, from the marker the
+   removal saga keeps on the tombstoned profile (functions/removalSaga.js). Admins
+   see every profile, so this needs no access to the server's operation records.
+   → null | { failed, step } — `step` says what was left to do, in words. */
+const REMOVAL_STEPS = {
+  validating: "turning off their sign-in",
+  disabled: "signing their devices out of notifications",
+  tokens_cleared: "releasing their open tasks",
+  tasks_detached: "writing the removal record",
+  audited: "finishing up",
+};
+export function unfinishedRemovalOf(profile) {
+  if (!profile || profile.status !== "removed") return null;
+  if (profile.removalState !== "in_progress" && profile.removalState !== "failed") return null;
+  const failed = profile.removalState === "failed";
+  return { failed, step: failed ? REMOVAL_STEPS[profile.removalFailedPhase] || "" : "" };
+}
 /* A failed registration action in words: the server's own message when it refused
    the request on purpose (those are written for people), else a safe generic line
    for the action. Never raw error text. */
@@ -56,8 +84,8 @@ export function registrationErrorText(e, action = "reject") {
    idempotent). `call(name, payload)` is the callable invoker; `flash(msg)` reports
    success. Nothing is swallowed. */
 export function makeRegistrationActions({ call, flash = () => {} }) {
-  const decide = async (user, mode, { applicantMessage = "", privateNote = "" } = {}) => {
-    const expectedRound = Number.isInteger(user.applicationRound) && user.applicationRound >= 1 ? user.applicationRound : 1;
+  // `expectedRound`: the round captured when the dialog opened (else the round on `user`).
+  const decide = async (user, mode, { applicantMessage = "", privateNote = "", expectedRound = applicationRoundOf(user) } = {}) => {
     try { await call("rejectRegistration", { targetUid: user.id, mode, expectedRound, applicantMessage, privateNote }); }
     catch (e) { throw new Error(registrationErrorText(e, mode)); }
     flash(mode === "block" ? "Application rejected and account blocked" : "Application rejected");
@@ -65,10 +93,17 @@ export function makeRegistrationActions({ call, flash = () => {} }) {
   return {
     reject: (user, opts) => decide(user, "reject", opts),
     block: (user, opts) => decide(user, "block", opts),
-    reconsider: async (user) => {
-      try { await call("reconsiderRegistration", { targetUid: user.id }); }
+    reconsider: async (user, { expectedRound = applicationRoundOf(user) } = {}) => {
+      try { await call("reconsiderRegistration", { targetUid: user.id, expectedRound }); }
       catch (e) { throw new Error(registrationErrorText(e, "reconsider")); }
       flash("Returned to the review queue");
+    },
+    // Finish a removal or block that stopped part-way. resumeOnly: the server never
+    // starts a new removal from this.
+    finishRemoval: async (user) => {
+      try { await call("removeUser", { targetUid: user.id, resumeOnly: true }); }
+      catch (e) { throw new Error(registrationErrorText(e, "finish")); }
+      flash("Removal finished");
     },
   };
 }

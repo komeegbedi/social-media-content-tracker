@@ -41,7 +41,7 @@ import { upcomingEvents, searchEvents, isoDate, seriesFromDoc, seriesCadenceLabe
 import { planTransition, workflowCapability, retryTransitionOnce } from "./workflowTransition";
 import { editorSnapshot, planTaskEdit, acceptTheirs, EDITOR_FIELD_LABELS } from "./taskEdit.js";
 import { userForm, userPayload, planUserSave, userSaveErrorText } from "./userEdit.js";
-import { accessScreenFor, reapplyState, registrationErrorText, makeRegistrationActions } from "./registration.js";
+import { accessScreenFor, reapplyState, registrationErrorText, makeRegistrationActions, applicationRoundOf } from "./registration.js";
 import { initFieldState, reconcileFieldState, editField, planFieldSave, settleFieldSave, saveConfirmed, hasUnsavedFieldEdits, pendingLinkEdits, linkView,
   markLinksSaved, classifySaveError, SAVE_ERROR_TEXT, LINK_KEYS } from "./taskFieldSave.js";
 import { useNotifications, NOTIF_META, NOTIF_FALLBACK, PREF_TYPES, NOTIF_SECTIONS, effectivePrefs, timeAgo } from "./notifications";
@@ -1229,8 +1229,13 @@ export function Rejected({ profile, request = (p) => callFunction("requestRegist
   const [tick, setTick] = useState(0);
   const st = reapplyState(profile, now());
   const [state, setState] = useState({ busy: false, err: "", sent: false });
-  const mounted = useRef(true);
-  useEffect(() => () => { mounted.current = false; }, []);
+  // Set on every mount (StrictMode mounts, unmounts and mounts again in development),
+  // so a reply after a real unmount is ignored but a reply after the StrictMode
+  // re-mount still lands.
+  const mounted = useRef(false);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  // One request at a time, even if the button is pressed twice before React re-renders.
+  const inFlight = useRef(false);
   // The button turns on by itself when the date passes while this screen is open.
   useEffect(() => {
     if (st.canRequest || st.after == null) return undefined;
@@ -1238,13 +1243,16 @@ export function Rejected({ profile, request = (p) => callFunction("requestRegist
     return () => clearTimeout(t);
   }, [st.canRequest, st.after, tick]); // eslint-disable-line react-hooks/exhaustive-deps
   const ask = async () => {
-    if (state.busy || !st.canRequest) return;
+    if (inFlight.current || state.busy || !st.canRequest) return;
+    inFlight.current = true;
     setState({ busy: true, err: "", sent: false });
     try {
       await request({});
       if (mounted.current) setState({ busy: false, err: "", sent: true });
     } catch (e) {
       if (mounted.current) setState({ busy: false, err: registrationErrorText(e, "reapply"), sent: false });
+    } finally {
+      inFlight.current = false;
     }
   };
   const first = String(profile.name || "").split(" ")[0];
@@ -1945,12 +1953,12 @@ function Board({ profile, isAdmin }) {
   // Edit / approve a profile: only the changed fields, checked against the CURRENT profile in
   // a transaction (src/userEdit.js). Throws a coded error the editor shows; the editor stays
   // open with everything typed until the save is confirmed.
-  const saveUserProfile = async (id, { baseline, payload, approve = false }) => {
+  const saveUserProfile = async (id, { baseline, payload, approve = false, expectedRound = null }) => {
     const activeAdmins = (users || []).filter((x) => x.role === "admin" && x.status === "approved" && x.disabled !== true).length;
     const res = await runTransaction(db, async (tx) => {
       const ref = doc(db, "users", id);
       const snap = await tx.get(ref);
-      const plan = planUserSave({ current: snap.exists() ? snap.data() : null, baseline, payload, approve, activeAdmins });
+      const plan = planUserSave({ current: snap.exists() ? snap.data() : null, baseline, payload, approve, activeAdmins, expectedRound });
       if (!plan.ok) throw Object.assign(new Error(plan.message), { code: plan.code });
       const write = approve ? { ...plan.patch, status: "approved" } : plan.patch;
       if (Object.keys(write).length) tx.update(ref, write);
@@ -2121,7 +2129,7 @@ function Board({ profile, isAdmin }) {
                   <Admin me={me} users={allUsers} tasks={activeTasks} trashed={trashedTasks(tasks)} teamUsers={users} issues={issues} eventSeries={eventSeries}
                     secReq={adminSecReq} focusUser={nav.user}
                     onEditUser={setEditUser} onEditTask={setEditTask}
-                    onRejectApplication={registrationActions.reject} onBlockApplication={registrationActions.block} onReconsiderApplication={registrationActions.reconsider} onRemoveUser={removeUserWithTasks} onDeleteTask={moveToTrash} onRestoreTask={restoreTask}
+                    onRejectApplication={registrationActions.reject} onBlockApplication={registrationActions.block} onReconsiderApplication={registrationActions.reconsider} onFinishRemoval={registrationActions.finishRemoval} onRemoveUser={removeUserWithTasks} onDeleteTask={moveToTrash} onRestoreTask={restoreTask}
                     onDuplicateTask={duplicateTask} onOpenTask={setOpenId}
                     onAutoAll={autoAll} onAutoOne={autoOne} onImport={importTasks} onResolveIssue={resolveIssue}
                     onAssignSuggested={assignSuggested} onNewForEvent={newForEvent} />
@@ -4913,6 +4921,8 @@ export function UserEditor({ user, onClose, onSave, onApprove }) {
   const isPending = user.status === "pending";
   // The form as opened (src/userEdit.js userForm): also the baseline a save is checked against.
   const [baseline] = useState(() => userForm(user));
+  // The application round as opened: an approval is only for this round (src/userEdit.js).
+  const [openedRound] = useState(() => applicationRoundOf(user));
   const [f, setF] = useState(baseline);
   const [busy, setBusy] = useState(false);           // a save / approval in flight
   const [saveErr, setSaveErr] = useState("");
@@ -4944,7 +4954,7 @@ export function UserEditor({ user, onClose, onSave, onApprove }) {
   const submit = async (fn) => {
     if (busy) return;
     setBusy(true); setSaveErr("");
-    try { await fn({ baseline, payload: payload() }); }
+    try { await fn({ baseline, payload: payload(), expectedRound: isPending ? openedRound : null }); }
     catch (e) { setSaveErr(userSaveErrorText(e)); setBusy(false); }
   };
   const reset = async () => {

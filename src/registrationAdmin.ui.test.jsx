@@ -27,7 +27,7 @@ function deferred() { let resolve, reject; const promise = new Promise((a, b) =>
 function setup(call, users = [PAT]) {
   const flash = vi.fn();
   const a = makeRegistrationActions({ call, flash });
-  const reg = { reject: vi.fn(a.reject), block: vi.fn(a.block), reconsider: vi.fn(a.reconsider) };
+  const reg = { reject: vi.fn(a.reject), block: vi.fn(a.block), reconsider: vi.fn(a.reconsider), finishRemoval: vi.fn(a.finishRemoval) };
   const onEditUser = vi.fn();
   render(<AdminPeople users={users} tasks={[]} onEditUser={onEditUser} reg={reg} onRemoveUser={vi.fn()} onAssignSuggested={vi.fn()} />);
   return { reg, flash, onEditUser };
@@ -120,7 +120,87 @@ describe("rejected applications", () => {
     fireEvent.click(screen.getByRole("button", { name: "Return to review queue" }));
     await act(async () => { fireEvent.click(within(dialog()).getByRole("button", { name: "Return to queue" })); });
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
-    expect(reg.reconsider).toHaveBeenCalledWith(RAY);
-    expect(call).toHaveBeenCalledWith("reconsiderRegistration", { targetUid: "r1" });
+    expect(reg.reconsider).toHaveBeenCalledWith(RAY, { expectedRound: 1 });
+    expect(call).toHaveBeenCalledWith("reconsiderRegistration", { targetUid: "r1", expectedRound: 1 });
+  });
+});
+
+/* A decision dialog keeps the application round it was opened on, even if the row's
+   live data moves on while it is open (the server refuses a mismatch). */
+describe("decision dialogs and the application round", () => {
+  function renderPeople(call, users) {
+    const a = makeRegistrationActions({ call, flash: vi.fn() });
+    const reg = { reject: vi.fn(a.reject), block: vi.fn(a.block), reconsider: vi.fn(a.reconsider), finishRemoval: vi.fn(a.finishRemoval) };
+    const props = { tasks: [], onEditUser: vi.fn(), reg, onRemoveUser: vi.fn(), onAssignSuggested: vi.fn() };
+    const r = render(<AdminPeople users={users} {...props} />);
+    return { reg, rerender: (next) => r.rerender(<AdminPeople users={next} {...props} />) };
+  }
+
+  test("Reject application sends the round seen when the dialog opened", async () => {
+    const call = vi.fn(async () => ({ data: { ok: true } }));
+    const { rerender } = renderPeople(call, [{ ...PAT, applicationRound: 1 }]);
+    openMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Reject application" }));
+    rerender([{ ...PAT, applicationRound: 2, pendingSource: "reapplication" }]);    // live update while open
+    await act(async () => { fireEvent.click(within(dialog()).getByRole("button", { name: "Reject application" })); });
+    expect(call).toHaveBeenCalledWith("rejectRegistration", expect.objectContaining({ targetUid: "p1", mode: "reject", expectedRound: 1 }));
+  });
+
+  test("a refused stale decision keeps the dialog and what the admin typed", async () => {
+    const call = vi.fn(async () => { throw Object.assign(new Error("This person asked for another review after you opened this page. Refresh, then decide again."), { code: "functions/failed-precondition" }); });
+    renderPeople(call, [{ ...PAT, applicationRound: 1 }]);
+    openMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Reject application" }));
+    fireEvent.change(within(dialog()).getByLabelText(/Message to the applicant/), { target: { value: "Thanks for applying." } });
+    await act(async () => { fireEvent.click(within(dialog()).getByRole("button", { name: "Reject application" })); });
+    expect(within(dialog()).getByRole("alert")).toHaveTextContent(/asked for another review after you opened this page/);
+    expect(within(dialog()).getByLabelText(/Message to the applicant/).value).toBe("Thanks for applying.");
+  });
+
+  test("Return to review queue sends the round seen when the dialog opened", async () => {
+    const call = vi.fn(async () => ({ data: { ok: true } }));
+    const { rerender } = renderPeople(call, [{ ...RAY, applicationRound: 1 }]);
+    fireEvent.click(screen.getByRole("button", { name: "Return to review queue" }));
+    rerender([{ ...RAY, applicationRound: 2 }]);
+    await act(async () => { fireEvent.click(within(dialog()).getByRole("button", { name: "Return to queue" })); });
+    expect(call).toHaveBeenCalledWith("reconsiderRegistration", { targetUid: "r1", expectedRound: 1 });
+  });
+});
+
+/* Removals and blocks that stopped part-way: listed from the profile marker alone (so
+   they survive a reload), finished with "Finish removal" (removeUser, resumeOnly). */
+describe("unfinished removals", () => {
+  const STUCK = { id: "x1", name: "Sam Stuck", status: "removed", disabled: true, role: "member", removalState: "failed", removalFailedPhase: "validating" };
+  const RUNNING = { id: "x2", name: "Rae Running", status: "removed", disabled: true, role: "member", removalState: "in_progress" };
+  const FINISHED = { id: "x3", name: "Fin Done", status: "removed", disabled: true, role: "member", removalState: "done" };
+  const OLD = { id: "x4", name: "Old Removed", status: "removed", disabled: true, role: "member" };   // before the marker existed
+
+  test("are listed with what's left to do; finished and older removals aren't", () => {
+    setup(vi.fn(), [STUCK, RUNNING, FINISHED, OLD]);
+    expect(screen.getByRole("heading", { name: "Unfinished removals" })).toBeInTheDocument();
+    expect(screen.getByText("Stopped while turning off their sign-in.")).toBeInTheDocument();
+    expect(screen.getByText(/Started but not finished/)).toBeInTheDocument();
+    expect(screen.queryByText("Fin Done")).toBeNull();
+    expect(screen.queryByText("Old Removed")).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Finish removal" })).toHaveLength(2);
+  });
+
+  test("Finish removal resumes only (never starts a removal); a failure stays visible and can be retried", async () => {
+    let fail = true;
+    const call = vi.fn(async () => { if (fail) throw Object.assign(new Error("boom"), { code: "functions/internal" }); return { data: { ok: true, phase: "done" } }; });
+    const flash = vi.fn();
+    const reg = { reject: vi.fn(), block: vi.fn(), reconsider: vi.fn(), finishRemoval: vi.fn(makeRegistrationActions({ call, flash }).finishRemoval) };
+    render(<AdminPeople users={[STUCK]} tasks={[]} onEditUser={vi.fn()} reg={reg} onRemoveUser={vi.fn()} onAssignSuggested={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Finish removal" }));
+    expect(dialog().textContent).toMatch(/already restricted/);
+    await act(async () => { fireEvent.click(within(dialog()).getByRole("button", { name: "Finish removal" })); });
+    expect(call).toHaveBeenCalledWith("removeUser", { targetUid: "x1", resumeOnly: true });
+    expect(within(dialog()).getByRole("alert")).toHaveTextContent("Couldn't finish this removal. Try again — it continues from where it stopped.");
+    expect(within(dialog()).queryByText(/boom/)).toBeNull();
+    fail = false;
+    await act(async () => { fireEvent.click(within(dialog()).getByRole("button", { name: "Finish removal" })); });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(flash).toHaveBeenCalledWith("Removal finished");
   });
 });

@@ -26,7 +26,9 @@ const { recipientEligible } = require("./notificationPolicy");
 const digestId = (uid, day) => `${uid}_${day}`;
 
 // One line per task per day (dedupe by taskId — several reminders for the same
-// task collapse to one digest row).
+// task collapse to one digest row). The flush applies this AFTER each item has been
+// checked (activeItems), so a reminder that still applies is never dropped because
+// an earlier one for the same task (queued for another role) no longer does.
 function dedupeDigestItems(items) {
   const byTask = new Map();
   for (const it of items || []) if (it && it.taskId && !byTask.has(it.taskId)) byTask.set(it.taskId, it);
@@ -58,12 +60,17 @@ async function enqueueDigestItem(uid, day, item) {
 // `roles` was recorded (only possible for digests pending across the release; they
 // are flushed within the day) keep the previous behaviour: no assignment check.
 // A task doc that's missing — clients never hard-delete tasks — is kept.
+// Each item is judged on its own roles; every task is read once (one getAll for the
+// digest's distinct tasks), however many items name it.
 async function activeItems(items, { uid = null, users = null, byUid = null } = {}) {
-  if (!items.length) return [];
-  const snaps = await db.getAll(...items.map((it) => db.doc(`tasks/${it.taskId}`)));
+  const list = (items || []).filter((it) => it && it.taskId);
+  if (!list.length) return [];
+  const ids = [...new Set(list.map((it) => it.taskId))];
+  const snaps = await db.getAll(...ids.map((id) => db.doc(`tasks/${id}`)));
+  const taskById = new Map(ids.map((id, i) => [id, snaps[i].exists ? snaps[i].data() : null]));
   const { resolveTaskRecipients } = require("./lib");
-  return items.filter((it, i) => {
-    const t = snaps[i].exists ? snaps[i].data() : null;
+  return list.filter((it) => {
+    const t = taskById.get(it.taskId);
     if (!t) return true;
     if (t.deletedAt || t.status === "Posted") return false;
     if (!uid || !users || !Array.isArray(it.roles) || !it.roles.length) return true;
@@ -89,7 +96,9 @@ async function flushDigests({ byUid, send } = {}) {
     const why = !recipientEligible("reminder", user) ? "ineligible-recipient"
       : !emailAllow(user) ? "email-off" : !prefsAllow(user, "reminder") ? "type-off" : null;
     if (why) { await doc.ref.update({ status: "skipped", note: why }); continue; }
-    const items = await activeItems(dedupeDigestItems(d.items), { uid: d.uid, users: Object.values(byUid), byUid });
+    // Check every queued item first, then keep one row per task among those that
+    // still apply.
+    const items = dedupeDigestItems(await activeItems(d.items || [], { uid: d.uid, users: Object.values(byUid), byUid }));
     if (!items.length) { await doc.ref.update({ status: "skipped", note: "no-active-items" }); continue; }
     const r = await sendFn({ user, items, notificationId: d.notificationId });
     const terminal = ["sent", "already-sent", "skipped", "suppressed"].includes(r && r.status)

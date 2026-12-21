@@ -32,7 +32,11 @@ async function activeAdminCount(database) {
    If the account has moved on since (e.g. a pending registration another admin
    approved), the request is refused as stale instead of removing a different
    kind of account than the one confirmed. */
-async function removeUserCore({ database, callerUid, targetUid, policy, expectedStatus = null, deps = {} }) {
+/* `resumeOnly`: finish an unfinished removal (Admin → People → "Finish removal",
+   for a removal or a registration block that stopped part-way); never starts a new
+   one. The decision maker recorded on the op is kept; the caller is recorded as the
+   admin who resumed it (functions/removalSaga.js). */
+async function removeUserCore({ database, callerUid, targetUid, policy, expectedStatus = null, resumeOnly = false, deps = {} }) {
   const disable = deps.disableAuthUser || disableAuthUser;
   const [callerSnap, targetSnap, admins] = await Promise.all([
     database.doc(`users/${callerUid}`).get(),
@@ -61,6 +65,7 @@ async function removeUserCore({ database, callerUid, targetUid, policy, expected
     const phase = await run();
     return { ok: true, opId: opRef.id, phase, ...(await fallbackOf(opRef)) };
   }
+  if (resumeOnly) throw new HttpsError("failed-precondition", "There's no unfinished removal for this account. Refresh to see its current state.");
 
   // 3. Fresh removal → target checks + reassignment policy validation, then create
   //    the op and run. The policy is validated (and its target resolved to a name)
@@ -125,8 +130,9 @@ exports.removeUser = onCall({ memory: "256MiB", timeoutSeconds: 120 }, async (re
   const targetUid = String((req.data && req.data.targetUid) || "");
   const policy = (req.data && req.data.policy) || null;
   const expectedStatus = (req.data && req.data.expectedStatus) || null;
+  const resumeOnly = !!(req.data && req.data.resumeOnly === true);
   try {
-    return await removeUserCore({ database: db, callerUid: req.auth.uid, targetUid, policy, expectedStatus });
+    return await removeUserCore({ database: db, callerUid: req.auth.uid, targetUid, policy, expectedStatus, resumeOnly });
   } catch (e) {
     if (e instanceof HttpsError) throw e;
     logger.error("removeUser failed", { targetUid, message: String((e && e.message) || e).slice(0, 300) });

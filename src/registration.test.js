@@ -55,7 +55,7 @@ test("an admin action that fails THROWS its message in words (the dialog stays o
   await a.block(user);
   await a.reconsider(user);
   assert.deepEqual(flashes, ["Application rejected", "Application rejected and account blocked", "Returned to the review queue"]);
-  assert.deepEqual(calls.at(-1), ["reconsiderRegistration", { targetUid: "p1" }]);
+  assert.deepEqual(calls.at(-1), ["reconsiderRegistration", { targetUid: "p1", expectedRound: 1 }]);
   // The round the admin is looking at goes with the decision, so a newer application isn't decided on.
   await a.reject({ id: "p2", applicationRound: 3 });
   assert.equal(calls.at(-1)[1].expectedRound, 3);
