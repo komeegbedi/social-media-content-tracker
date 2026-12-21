@@ -1,0 +1,39 @@
+/* The sign-in screen's failure messages, rendered (synthetic data; Firebase Auth is a
+   fake). REG-13: an account whose sign-in was turned off (blocked applicant, removed
+   member) is told it can't sign in, in words that give nothing away, and the message
+   is announced; a wrong password still gets the usual message.
+   Run: npm run test:ui */
+import { test, expect, vi, beforeEach } from "vitest";
+import { render, screen, fireEvent } from "@testing-library/react";
+
+const authFake = vi.hoisted(() => ({ signIn: null }));
+vi.mock("./firebase", () => ({ auth: {}, db: {}, googleProvider: {}, callFunction: vi.fn() }));
+vi.mock("firebase/auth", async (orig) => ({ ...(await orig()), signInWithEmailAndPassword: (...a) => authFake.signIn(...a) }));
+vi.mock("./push", () => ({ pushState: () => "unsupported", enablePush: vi.fn(), listenForeground: () => () => {}, refreshPushToken: vi.fn() }));
+
+import { Login } from "./App.jsx";
+
+const fail = (code) => async () => { throw Object.assign(new Error(`Firebase: Error (${code}).`), { code }); };
+beforeEach(() => { authFake.signIn = vi.fn(fail("auth/user-disabled")); });
+const signIn = () => {
+  fireEvent.change(document.querySelector("#login-email"), { target: { value: "dee@example.test" } });
+  fireEvent.change(document.querySelector("#login-password"), { target: { value: "synthetic-password" } });
+  fireEvent.click(screen.getByRole("button", { name: "Sign in", exact: true }));
+};
+
+test("a disabled account: an understandable message that doesn't say why or name the account, announced as an alert", async () => {
+  render(<Login />);
+  signIn();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toBe("We couldn't sign you in with this account. If you think this is a mistake, contact your creative team lead.");
+  expect(alert.textContent).not.toMatch(/dee@example\.test|block|remov|reject|disabl|Something went wrong/i);
+  expect(authFake.signIn).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("button", { name: "Sign in", exact: true })).not.toBeDisabled();   // can try again
+});
+
+test("a wrong password still says the email or password isn't right", async () => {
+  authFake.signIn = vi.fn(fail("auth/invalid-credential"));
+  render(<Login />);
+  signIn();
+  expect((await screen.findByRole("alert")).textContent).toBe("Email or password isn't right.");
+});

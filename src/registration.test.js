@@ -89,3 +89,66 @@ test("Finish removal reports a partial reassignment as needing follow-up", async
   await makeRegistrationActions({ call: async () => ({ data: { ok: true, phase: "done" } }), flash: (...a) => ok.push(a) }).finishRemoval({ id: "u1" });
   assert.deepEqual(ok, [["Removal finished"]]);
 });
+
+/* RM-02: team removal feedback. The dialog shows a failure's reason itself, so the app
+   must not add a second, generic error banner — it only clears "Removing…". */
+test("removeWithFeedback: a failure clears the pending banner, adds no generic error and rethrows", async () => {
+  const { removeWithFeedback } = await import("./registration.js");
+  const log = [];
+  const err = Object.assign(new Error("QA reviewers can't take production work."), { code: "functions/failed-precondition" });
+  await assert.rejects(removeWithFeedback({
+    call: async () => { throw err; }, payload: { targetUid: "u1" },
+    showPending: (m) => log.push(["pending", m]), flash: (m, k) => log.push(["flash", m, k]), clear: () => log.push(["clear"]),
+  }), (e) => e === err);
+  assert.deepEqual(log, [["pending", "Removing from team…"], ["clear"]]);
+});
+
+test("removeWithFeedback: success says so once; a partial reassignment is a warning", async () => {
+  const { removeWithFeedback } = await import("./registration.js");
+  const run = async (data) => {
+    const log = [];
+    const calls = [];
+    await removeWithFeedback({
+      call: async (p) => { calls.push(p); return { data }; }, payload: { targetUid: "u1", policy: { mode: "reassign", reassignToUid: "u2" } },
+      showPending: (m) => log.push(["pending", m]), flash: (m, k) => log.push(["flash", m, k]), clear: () => log.push(["clear"]),
+    });
+    return { log, calls };
+  };
+  const ok = await run({ done: true });
+  assert.deepEqual(ok.log, [["pending", "Removing from team…"], ["flash", "Removed from team", "ok"]]);
+  assert.deepEqual(ok.calls, [{ targetUid: "u1", policy: { mode: "reassign", reassignToUid: "u2" } }]);
+  const partial = await run({ reassignFallback: "QA reviewers can't take production work.", reassignment: { reassigned: 2, unassigned: 1, toName: "Rae" } });
+  assert.equal(partial.log.length, 2);
+  assert.equal(partial.log[1][2], "err");
+  assert.match(partial.log[1][1], /^Removed from team\. Only part of their work was reassigned: 2 tasks went to Rae, and 1 task was left unassigned\./);
+});
+
+/* REG-13: a blocked or removed account (Auth "user-disabled") gets an understandable
+   message that gives nothing away; every other sign-in message is unchanged. */
+test("signInErrorText: a disabled account is told it can't sign in, without saying why", async () => {
+  const { signInErrorText } = await import("./registration.js");
+  const t = signInErrorText({ code: "auth/user-disabled", message: "Firebase: Error (auth/user-disabled)." });
+  assert.equal(t, "We couldn't sign you in with this account. If you think this is a mistake, contact your creative team lead.");
+  assert.doesNotMatch(t, /block|remov|reject|disabl|Firebase|auth\//i);
+  assert.notEqual(t, signInErrorText({ code: "auth/internal-error" }));
+});
+
+test("signInErrorText: the other sign-in messages are unchanged", async () => {
+  const { signInErrorText } = await import("./registration.js");
+  const cases = {
+    "auth/invalid-credential": "Email or password isn't right.",
+    "auth/wrong-password": "Email or password isn't right.",
+    "auth/user-not-found": "Email or password isn't right.",
+    "auth/email-already-in-use": "That email already has an account. Try signing in.",
+    "auth/weak-password": "Password should be at least 6 characters.",
+    "auth/invalid-email": "That doesn't look like a valid email.",
+    "auth/too-many-requests": "Too many attempts. Please wait a moment and try again.",
+    "auth/popup-closed-by-user": "Google sign-in was cancelled.",
+    "auth/popup-blocked": "Your browser blocked the sign-in window. Allow pop-ups for this site, or use email sign-in.",
+    "auth/missing-initial-state": "Google sign-in couldn't complete on this browser. Please tap it again, or sign in with email.",
+    "auth/internal-error": "Something went wrong. Please try again.",
+  };
+  for (const [code, text] of Object.entries(cases)) assert.equal(signInErrorText({ code }), text, code);
+  assert.equal(signInErrorText({ code: "auth/user-disabled" }, true), "Unable to connect right now. Please check your internet connection and try again.", "offline wins");
+  assert.equal(signInErrorText(null), "Something went wrong. Please try again.");
+});

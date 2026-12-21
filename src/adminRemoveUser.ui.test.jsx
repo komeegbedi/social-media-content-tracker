@@ -122,3 +122,74 @@ describe("RemoveUserModal submission lifecycle", () => {
     expect((await screen.findByRole("alert")).textContent).toBe("You can't remove your own account.");
   });
 });
+
+/* RM-02: the chosen person stops being eligible while the dialog is open (the team list
+   is live), or the server refuses them. The picker must show what will actually be sent. */
+describe("RemoveUserModal when the chosen person can no longer take the work", () => {
+  const live = (benOver = {}) => [
+    leaving,
+    { id: "u2", name: "Ben", status: "approved", ...benOver },
+    { id: "u7", name: "Cara", status: "approved" },
+    { id: "u3", name: "Quinn QA", status: "approved", qa: true },
+  ];
+  const picker = () => screen.getByRole("combobox", { name: /Reassign their active tasks to/ });
+  const shown = (sel) => sel.options[sel.selectedIndex]?.textContent;
+
+  test.each([
+    ["made a QA reviewer", { qa: true }],
+    ["marked unavailable", { available: false }],
+    ["disabled", { disabled: true }],
+    ["removed", { status: "removed", disabled: true }],
+  ])("%s: the picker says so instead of showing someone else, and Remove waits for a new choice", async (_why, over) => {
+    const onConfirm = vi.fn(async () => {});
+    const { rerender } = render(<RemoveUserModal user={leaving} tasks={tasks} team={live()} onClose={() => {}} onConfirm={onConfirm} />);
+    fireEvent.click(screen.getByRole("radio", { name: /Reassign their active tasks/ }));
+    expect(shown(picker())).toBe("Ben");
+    rerender(<RemoveUserModal user={leaving} tasks={tasks} team={live(over)} onClose={() => {}} onConfirm={onConfirm} />);
+    expect(picker().value).toBe("");
+    expect(shown(picker())).toBe("Choose a person");
+    expect(screen.getByText("Ben can't take this work any more. Choose someone else, or keep the tasks unassigned.")).toBeInTheDocument();
+    expect(picker().getAttribute("aria-describedby")).toBe("rm-target-lost");
+    expect(removeButton()).toBeDisabled();
+    fireEvent.click(removeButton());
+    expect(onConfirm).not.toHaveBeenCalled();
+    // the first listed person can now be chosen (a real change, not the displayed default)
+    fireEvent.change(picker(), { target: { value: "u7" } });
+    expect(shown(picker())).toBe("Cara");
+    expect(screen.queryByText(/can't take this work any more/)).toBeNull();
+    fireEvent.click(removeButton());
+    await waitFor(() => expect(onConfirm).toHaveBeenCalledWith({ mode: "reassign", target: "u7" }));
+  });
+
+  test("a server refusal keeps its reason; once the list catches up the choice is cleared, and the retry sends the new person", async () => {
+    const onConfirm = vi.fn()
+      .mockRejectedValueOnce(fnError("functions/failed-precondition", "QA reviewers can't take production work. Choose a production team member."))
+      .mockResolvedValueOnce(undefined);
+    const { rerender } = render(<RemoveUserModal user={leaving} tasks={tasks} team={live()} onClose={() => {}} onConfirm={onConfirm} />);
+    fireEvent.click(screen.getByRole("radio", { name: /Reassign their active tasks/ }));
+    fireEvent.click(removeButton());
+    expect((await screen.findByRole("alert")).textContent).toBe("QA reviewers can't take production work. Choose a production team member.");
+    expect(onConfirm).toHaveBeenLastCalledWith({ mode: "reassign", target: "u2" });
+    await waitFor(() => expect(removeButton()).not.toBeDisabled());
+    expect(shown(picker())).toBe("Ben");                                     // what is shown is what is held
+    rerender(<RemoveUserModal user={leaving} tasks={tasks} team={live({ qa: true })} onClose={() => {}} onConfirm={onConfirm} />);
+    expect(screen.getByRole("alert").textContent).toMatch(/QA reviewers can't take production work/);
+    expect(shown(picker())).toBe("Choose a person");
+    expect(removeButton()).toBeDisabled();
+    fireEvent.change(picker(), { target: { value: "u7" } });
+    fireEvent.click(removeButton());
+    await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(2));
+    expect(onConfirm).toHaveBeenLastCalledWith({ mode: "reassign", target: "u7" });
+  });
+
+  test("keeping the tasks unassigned is still possible after the chosen person drops out", async () => {
+    const onConfirm = vi.fn(async () => {});
+    const { rerender } = render(<RemoveUserModal user={leaving} tasks={tasks} team={live()} onClose={() => {}} onConfirm={onConfirm} />);
+    fireEvent.click(screen.getByRole("radio", { name: /Reassign their active tasks/ }));
+    rerender(<RemoveUserModal user={leaving} tasks={tasks} team={live({ qa: true })} onClose={() => {}} onConfirm={onConfirm} />);
+    fireEvent.click(screen.getByRole("radio", { name: /Keep the tasks unassigned/ }));
+    expect(removeButton()).not.toBeDisabled();
+    fireEvent.click(removeButton());
+    await waitFor(() => expect(onConfirm).toHaveBeenCalledWith({ mode: "unassign", target: undefined }));
+  });
+});
