@@ -26,6 +26,7 @@ import { videoRecord } from "./academyVideo.js";
 import { fitText } from "./academyTextLimit.js";
 import { SECTION_MAX, writeSizeRefusal } from "./academyCapacity.js";
 import { createStarterCategories } from "./academyBootstrap.js";
+import { planCategoryEdit } from "./academyCategoryEdit.js";
 import { runCourseDeletion, pathsReferencingCourse, REF, classifyImageRefs, PENDING_IMAGES_MAX } from "./academyDeletion.js";
 import { courseRow } from "./academyCategoryDeletion.js";
 import { GUIDE_CONTENT_FIELDS, guideDraftFromLive, guidePublishIssues, guideRow } from "./academyGuides.js";
@@ -177,6 +178,18 @@ const stamp = (me, create = false) => ({ updatedAt: serverTimestamp(), updatedBy
    category and its hidden-index entry are written together. The older direct creator
    (createCategory) had no callers and was removed. */
 export const updateCategory = (me, id, patch) => updateDoc(doc(db, "academyCategories", id), { ...patch, ...stamp(me) });
+/* The category editor's text save (AC-02). Planned against the CURRENT record inside a
+   transaction (planCategoryEdit, academyCategoryEdit.js): only the fields the admin
+   changed are written, a field someone else changed meanwhile is a conflict (nothing is
+   written), and a deleted category is reported, never re-created. Firestore re-runs the
+   plan on fresh data if the record changes during the transaction. */
+export const saveCategoryText = (me, id, { base, values }) => runTransaction(db, async (tx) => {
+  const ref = doc(db, "academyCategories", id);
+  const snap = await tx.get(ref);
+  const plan = planCategoryEdit(snap.exists() ? snap.data() : null, base, values);
+  if (plan.ok && !plan.noop) tx.update(ref, { ...plan.update, ...stamp(me) });
+  return plan;
+});
 /* v6 workspace: a NEW category is created as a private draft (hidden) the
    moment it has a name (or needs an id for its cover). The id is a slug plus a
    short random suffix, fixed forever after; renames never touch it. */

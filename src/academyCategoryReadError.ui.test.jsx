@@ -8,13 +8,14 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { dataMock, ME } from "./test-support/courseWorkspaceHarness.jsx";
 
-const reads = vi.hoisted(() => ({ recs: null, idx: null, retry: null, update: null }));
+const reads = vi.hoisted(() => ({ recs: null, idx: null, retry: null, update: null, save: null }));
 vi.mock("./academyData.js", async (orig) => ({
   ...(await dataMock(orig)),
   useCategoryRecords: () => reads.recs,
   useCategoryIndex: () => reads.idx,
   retryCategoryReads: (...a) => reads.retry(...a),
   updateCategory: (...a) => reads.update(...a),
+  saveCategoryText: (...a) => reads.save(...a),
 }));
 vi.mock("./appUpdate.js", async (orig) => ({ ...(await orig()), registerUnsaved: () => () => {} }));
 
@@ -25,6 +26,7 @@ beforeEach(() => {
   reads.idx = { hidden: [], loaded: true, error: null };
   reads.retry = vi.fn();
   reads.update = vi.fn(async () => {});
+  reads.save = vi.fn(async () => ({ ok: true, update: {} }));
 });
 
 function renderCategory(id) {
@@ -46,6 +48,7 @@ test.each([
   fireEvent.click(screen.getByRole("button", { name: "Try again" }));
   expect(reads.retry).toHaveBeenCalledTimes(1);
   expect(reads.update).not.toHaveBeenCalled();
+  expect(reads.save).not.toHaveBeenCalled();
 });
 
 test("with the reads working, the same category opens in the editor", async () => {
