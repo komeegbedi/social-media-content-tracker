@@ -70,21 +70,40 @@ export function planCategoryEdit(current, base, form) {
    their stored value on the server; the others keep their baseline (remote changes to
    them are adopted separately, by reconcileCategoryForm). */
 export function baselineAfterSave(base, sentForm) {
-  const next = { ...base };
-  for (const k of changedCategoryFields(base, sentForm)) next[k] = storedCategoryText(k, sentForm[k]);
+  return baselineAfterSubmittedSave(base, base, sentForm);
+}
+
+/* The same, for a save that ran while the editor kept going. A save takes snapshots of the
+   baseline it was planned from (base0) and of what it submitted (sent) BEFORE it is
+   awaited; meanwhile the baseline can move (another admin's change to a field this save
+   didn't submit is reconciled into it). On success only the fields this save submitted
+   advance, to the value now stored; every other field keeps the current baseline, so a
+   remote value reconciled during the save is never put back to its obsolete one. */
+export function baselineAfterSubmittedSave(currentBase, base0, sent) {
+  const next = { ...currentBase };
+  for (const k of changedCategoryFields(base0, sent)) next[k] = storedCategoryText(k, sent[k]);
   return next;
 }
 
 /* A newer record arrived from the server while the editor is open. Fields the admin
    hasn't changed follow the server (form and baseline); fields they have changed keep
    their text and baseline, so a later save detects a real conflict instead of hiding it.
-   Returns null when nothing needs to change. */
-export function reconcileCategoryForm(base, form, rec) {
+   Returns null when nothing needs to change.
+   Options, for a save in flight (CategoryWorkspace):
+     fields  only these fields are considered (default: all). While a save runs, the
+             fields it submitted are left out: the record may already show that save's
+             own value, which must not overwrite text the admin typed (or reverted) since.
+     stale   { field: value } a record value to ignore for that field. Once the save
+             returns, its submitted fields are reconsidered; the record can still show
+             the value from before the save (the listener hasn't caught up), which is
+             not a newer change. */
+export function reconcileCategoryForm(base, form, rec, { fields = CATEGORY_TEXT_FIELDS, stale = null } = {}) {
   const cur = categoryTextOf(rec);
   let nextBase = null, nextForm = null;
-  for (const k of CATEGORY_TEXT_FIELDS) {
+  for (const k of fields) {
     const dirty = !sameCategoryText(k, form[k], base[k]);
     if (dirty || sameCategoryText(k, cur[k], base[k])) continue;
+    if (stale && k in stale && sameCategoryText(k, cur[k], stale[k])) continue;
     nextBase = nextBase || { ...base }; nextForm = nextForm || { ...form };
     nextBase[k] = cur[k]; nextForm[k] = cur[k];
   }

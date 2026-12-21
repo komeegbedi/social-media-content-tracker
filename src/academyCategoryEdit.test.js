@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   planCategoryEdit, changedCategoryFields, storedCategoryText, categoryTextOf,
-  baselineAfterSave, reconcileCategoryForm, resolveCategoryConflict,
+  baselineAfterSave, baselineAfterSubmittedSave, reconcileCategoryForm, resolveCategoryConflict,
 } from "./academyCategoryEdit.js";
 
 const REC = { name: "Lighting", description: "All about light", short: "Light", hidden: false, order: 2, cover: { path: "academy/catCovers/a.png" }, courseOrder: ["c1"] };
@@ -81,6 +81,45 @@ test("after a save, the baseline holds what was sent; remote changes are adopted
   assert.equal(reconcileCategoryForm(nb, sent, { ...REC, description: "New" }), null, "nothing new");
 });
 
+test("a save that ran while another admin's description was reconciled: only the submitted field advances", () => {
+  const base0 = { ...base };
+  const sent = { ...base0, name: "Lighting 101" };
+  // during the save the listener adopted B's description into the baseline (and the form)
+  const during = { ...base0, description: "Light and shadow" };
+  const nb = baselineAfterSubmittedSave(during, base0, sent);
+  assert.deepEqual(nb, { ...base0, name: "Lighting 101", description: "Light and shadow" });
+  // the previous helper, given the moved baseline, would put the obsolete description back
+  assert.equal(baselineAfterSave(during, sent).description, base0.description, "the reported defect, for the record");
+  // so a SECOND remote description update is still adopted into the untouched field
+  const form = { ...sent, description: "Light and shadow" };
+  const r = reconcileCategoryForm(nb, form, { ...REC, name: "Lighting 101", description: "v2" });
+  assert.equal(r.form.description, "v2");
+  // and the next name save plans no description conflict
+  const p = planCategoryEdit({ ...REC, name: "Lighting 101", description: "v2" }, r.base, { ...r.form, name: "Lighting 102" });
+  assert.deepEqual(p.update, { name: "Lighting 102" });
+  // baselineAfterSave is the no-concurrency case of the same rule
+  assert.deepEqual(baselineAfterSave(base0, sent), baselineAfterSubmittedSave(base0, base0, sent));
+});
+
+test("while a save runs its submitted fields can be left out of reconciliation; afterwards the pre-save value is not 'newer'", () => {
+  // A reverted the name during the save; the record already shows the save's own value
+  const form = { ...base };
+  const rec = { ...REC, name: "Lighting 101", description: "B's text" };
+  const r = reconcileCategoryForm(base, form, rec, { fields: ["description", "short"] });
+  assert.equal(r.form.name, "Lighting", "the revert is not overwritten by the save's own snapshot");
+  assert.equal(r.form.description, "B's text", "other fields still follow");
+  // after success: base holds the saved name; the record not caught up yet still shows the old one
+  const after = { ...base, name: "Lighting 101" };
+  const clean = { ...after };
+  assert.equal(reconcileCategoryForm(after, clean, REC, { fields: ["name"], stale: { name: "Lighting" } }), null);
+  // …but a genuinely newer name someone wrote after the commit is adopted
+  const r2 = reconcileCategoryForm(after, clean, { ...REC, name: "Lighting by Al" }, { fields: ["name"], stale: { name: "Lighting" } });
+  assert.equal(r2.form.name, "Lighting by Al");
+  assert.equal(r2.base.name, "Lighting by Al");
+  // a field still being typed is never overwritten
+  assert.equal(reconcileCategoryForm(after, { ...after, name: "Lighting 102" }, { ...REC, name: "Lighting by Al" }, { fields: ["name"], stale: { name: "Lighting" } }), null);
+});
+
 test("resolving a conflict: 'theirs' adopts their value; 'mine' re-bases so the next plan writes mine", () => {
   const form = { ...base, name: "Mine" };
   const conflicts = [{ key: "name", mine: "Mine", theirs: "Theirs" }];
@@ -102,7 +141,9 @@ test("the category editor saves through the transactional planner, never a whole
   const ws = readFileSync(new URL("./AcademyWorkspace.jsx", import.meta.url), "utf8");
   const data = readFileSync(new URL("./academyData.js", import.meta.url), "utf8");
   const editor = ws.slice(ws.indexOf("export function CategoryWorkspace("), ws.indexOf("function CatSaveStatus("));
-  assert.match(editor, /await saveCategoryText\(me, cid, \{ base: baseRef\.current, values: sent \}\)/);
+  assert.match(editor, /const base0 = \{ \.\.\.baseRef\.current \}, sent = \{ \.\.\.fRef\.current \};/, "the save's baseline and values are snapshots taken before awaiting");
+  assert.match(editor, /await saveCategoryText\(me, cid, \{ base: base0, values: sent \}\)/);
+  assert.match(editor, /baselineAfterSubmittedSave\(baseRef\.current, base0, sent\)/, "only the submitted fields advance");
   assert.doesNotMatch(editor, /updateCategory\(me, cid, \{ name:/, "no whole-form text write");
   assert.match(editor, /const run = saving\.current\.then\(\(\) => persistOnce\(\)\);/, "saves run one at a time");
   const save = data.slice(data.indexOf("export const saveCategoryText"), data.indexOf("export async function createCategoryDraft"));
