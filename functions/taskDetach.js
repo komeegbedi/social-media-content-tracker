@@ -19,13 +19,18 @@ const { FieldValue } = require("./lib");
 
 /* Why `u` can't take over production work, or null. Mirrors isAssignable in
    src/data.js: an active (not `disabled`), approved production member — never QA,
-   Admin+QA included — who is available. */
+   Admin+QA included — who is available.
+   Returns [httpsCode, message, details]. `details` is the stable, structured reason the
+   removal dialog acts on (it never parses the message): reason
+   REASSIGN_TARGET_REFUSED, plus `why` for the record. Clients that predate it ignore it. */
+const REASSIGN_TARGET_REFUSED = "reassign_target_ineligible";
+const refused = (code, message, why) => [code, message, { reason: REASSIGN_TARGET_REFUSED, why }];
 function reassignTargetIssue(u) {
-  if (!u) return ["invalid-argument", "The person to reassign work to wasn't found."];
+  if (!u) return refused("invalid-argument", "The person to reassign work to wasn't found.", "not_found");
   if (u.disabled === true || !(u.status === "approved" || u.role === "admin"))
-    return ["failed-precondition", "You can only reassign work to an active team member."];
-  if (u.qa === true) return ["failed-precondition", "QA reviewers can't take production work. Choose a production team member."];
-  if (u.available === false) return ["failed-precondition", "That person is marked unavailable. Choose someone available, or keep the tasks unassigned."];
+    return refused("failed-precondition", "You can only reassign work to an active team member.", "inactive");
+  if (u.qa === true) return refused("failed-precondition", "QA reviewers can't take production work. Choose a production team member.", "qa");
+  if (u.available === false) return refused("failed-precondition", "That person is marked unavailable. Choose someone available, or keep the tasks unassigned.", "unavailable");
   return null;
 }
 
@@ -41,7 +46,7 @@ function validatePolicy(policy, byUid, removedUid) {
   if (mode === "unassign") return { ok: true, resolvedTargetName: null };
   const uid = policy && policy.reassignToUid;
   if (!uid) return { error: ["invalid-argument", "The person to reassign work to wasn't found."] };
-  if (uid === removedUid) return { error: ["failed-precondition", "You can't reassign work to the person being removed."] };
+  if (uid === removedUid) return { error: refused("failed-precondition", "You can't reassign work to the person being removed.", "self") };
   const u = byUid ? byUid[uid] : null;
   const issue = reassignTargetIssue(u);
   if (issue) return { error: issue };
@@ -187,4 +192,4 @@ async function detachTasks({ db, opRef, userName, mode, resolvedTargetName, remo
   }
 }
 
-module.exports = { validatePolicy, reassignTargetIssue, detachPatch, detachTasks };
+module.exports = { validatePolicy, reassignTargetIssue, detachPatch, detachTasks, REASSIGN_TARGET_REFUSED };
