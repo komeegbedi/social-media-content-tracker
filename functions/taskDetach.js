@@ -84,10 +84,15 @@ function detachPatch(task, userName, mode, resolvedTargetName, removedUid, resol
    task not having changed since this chunk read it (lastUpdateTime): if an admin
    edits one of the tasks meanwhile, the whole chunk (cursor included) is refused
    and re-read, so their edit is never overwritten by a patch computed from the
-   older copy. `hooks.afterChunk` / `hooks.beforeCommit` are test seams. */
+   older copy. `hooks.afterChunk` / `hooks.beforeCommit` are test seams.
+   `verifyOp(opData, expectedCursor)` (the removal saga's ownership check): when
+   given, each chunk commits in a transaction that first re-reads the op and calls
+   it — it throws if this worker no longer owns the op or the cursor has moved, so a
+   stale worker can't write tasks or move the cursor backwards — and returns extra
+   op fields to write (the lease renewal). */
 const MAX_CHUNK_ATTEMPTS = 5;
-const isConflict = (e) => e && (e.code === 9 || e.code === 10 || e.code === "failed-precondition" || e.code === "aborted");
-async function detachTasks({ db, opRef, userName, mode, resolvedTargetName, removedUid, resolvedTargetUid, page = 400, hooks = {} }) {
+const isConflict = (e) => e && !e.removalSuperseded && (e.code === 9 || e.code === 10 || e.code === "failed-precondition" || e.code === "aborted");
+async function detachTasks({ db, opRef, userName, mode, resolvedTargetName, removedUid, resolvedTargetUid, page = 400, hooks = {}, verifyOp = null }) {
   let cursor = (await opRef.get()).data().taskCursor || null;
   for (;;) {
     let snap;
@@ -97,7 +102,7 @@ async function detachTasks({ db, opRef, userName, mode, resolvedTargetName, remo
       snap = await q.get();
       if (snap.empty) break;
 
-      const batch = db.batch();
+      const writes = [];
       for (const doc of snap.docs) {
         const t = doc.data();
         if (t.status === "Posted") continue;              // history — never touched
@@ -108,11 +113,27 @@ async function detachTasks({ db, opRef, userName, mode, resolvedTargetName, remo
         // it through the normal owner/crew flow, exactly like any restored content.
         if (t.deletedAt) continue;
         const patch = detachPatch(t, userName, mode, resolvedTargetName, removedUid, resolvedTargetUid);
-        if (patch) { patch.updatedAt = FieldValue.serverTimestamp(); batch.update(doc.ref, patch, { lastUpdateTime: doc.updateTime }); }
+        if (patch) { patch.updatedAt = FieldValue.serverTimestamp(); writes.push({ ref: doc.ref, patch, time: doc.updateTime }); }
       }
-      batch.update(opRef, { taskCursor: snap.docs[snap.docs.length - 1].id, updatedAt: FieldValue.serverTimestamp() });
+      const next = snap.docs[snap.docs.length - 1].id;
       if (hooks.beforeCommit) await hooks.beforeCommit(attempt);
-      try { await batch.commit(); break; }                 // writes + cursor advance are atomic
+      const from = cursor;
+      try {
+        if (verifyOp) {
+          await db.runTransaction(async (tx) => {
+            const cur = (await tx.get(opRef)).data();
+            const extra = verifyOp(cur, from) || {};
+            for (const w of writes) tx.update(w.ref, w.patch, { lastUpdateTime: w.time });
+            tx.update(opRef, { taskCursor: next, ...extra, updatedAt: FieldValue.serverTimestamp() });
+          });
+        } else {
+          const batch = db.batch();
+          for (const w of writes) batch.update(w.ref, w.patch, { lastUpdateTime: w.time });
+          batch.update(opRef, { taskCursor: next, updatedAt: FieldValue.serverTimestamp() });
+          await batch.commit();
+        }
+        break;                                             // writes + cursor advance are atomic
+      }
       catch (e) { if (!isConflict(e) || attempt >= MAX_CHUNK_ATTEMPTS) throw e; }   // a task changed → re-read this chunk
     }
     if (snap.empty) break;

@@ -265,7 +265,11 @@ test("the completion record fails to write: nothing claims completion until a re
   assert.equal((await get("adminOps/remove_p1")).phase, "tasks_detached");
   assert.equal(unfinishedRemovalOf(await get("users/p1")).step, "writing the removal record");
   // Two finish attempts at once (two admins, or a double click): one completion record.
-  await Promise.all([finishAs("admin1", auth)({ id: "p1" }), finishAs("admin2", auth)({ id: "p1" })]);
+  // The second either finds the removal done, or is told another admin is finishing
+  // it (test/removal-concurrency.test.js covers each interleaving deterministically).
+  const both = await Promise.allSettled([finishAs("admin1", auth)({ id: "p1" }), finishAs("admin2", auth)({ id: "p1" })]);
+  assert.ok(both.some((r) => r.status === "fulfilled"));
+  for (const r of both) if (r.status === "rejected") assert.match(r.reason.message, /Another admin is finishing this removal/);
   assert.deepEqual(await auditIds("p1"), ["registration_blocked_p1_1", "remove_p1", "remove_p1_incomplete_tasks_detached"]);
   assert.equal((await get("auditEvents/remove_p1")).removedBy, "admin1");
   assert.equal((await get("adminOps/remove_p1")).phase, "done");

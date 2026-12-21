@@ -29,7 +29,27 @@
      • a failed phase writes ONE immutable `user_removal_incomplete` audit event per
        phase (create-if-absent); the completion audit (`user_removed`) is written
        only after Auth disabling, token clean-up and task detachment succeeded.
+
+   Ownership (concurrent workers: two admins pressing Finish, a retry racing a
+   resume, a worker that outlives its lease). A worker first CLAIMS the op in a
+   transaction: a bounded lease (`lease.owner`, `lease.expiresAt`, LEASE_MS) that
+   another worker can take over only after it expires. Every write that moves the
+   op on — each phase transition, the reassignment decision, every task-detach
+   chunk with its cursor, and the completion — runs in a transaction that first
+   checks this worker still owns the op and that it is still on the phase (and
+   cursor) the worker expects; otherwise the worker stops ("superseded") without
+   writing. So a done op stays done, a phase never moves backwards, the cursor
+   never moves backwards, and a stale worker's failure is never recorded over a
+   completion. External calls (Auth) run outside transactions; they are
+   idempotent, so a superseded worker repeating one is harmless.
+
+   Completion is ONE transaction: the user_removed audit event (create-if-absent),
+   the op's `phase: "done"` and the profile's `removalState: "done"` — so a done op
+   with an unfinished marker can't be produced, and one found from before this
+   change (or a missing legacy profile) is repaired / tolerated by the next call.
    =================================================================== */
+const crypto = require("crypto");
+const { HttpsError } = require("firebase-functions/v2/https");
 const { FieldValue } = require("./lib");
 const { detachTasks, reassignTargetIssue } = require("./taskDetach");
 
@@ -93,20 +113,22 @@ async function deleteAllTokens(db, uid) {
 // the Auth account WAS disabled (`authAccountDisabled`, `authDisabledAt`), tokens
 // cleared and tasks detached. `removedBy` is the deciding admin; `completedBy` is
 // whoever ran this final step (differs only when another admin resumed it).
-async function writeAuditEvent(db, opId, { targetUid, targetName, removedBy, completedBy, reason, authDisabledAt }) {
-  try {
-    await db.collection("auditEvents").doc(opId).create({
-      type: "user_removed", opId, targetUid, targetName: targetName || "",
-      removedBy: removedBy || "",
-      completedBy: completedBy || removedBy || "",
-      reason: reason || "team_removal",
-      authAccountDisabled: true,      // confirmed: this event follows a successful disable
-      authDisabledAt: authDisabledAt || null,
-      authAccountPreserved: true,     // Auth account disabled, not deleted
-      restorationAvailable: false,    // no one-click restore exists; re-onboarding is manual
-      at: FieldValue.serverTimestamp(),
-    });
-  } catch (e) { if (e.code !== 6) throw e; } // ALREADY_EXISTS → already audited
+function removalAuditEvent(opId, { targetUid, targetName, removedBy, completedBy, reason, authDisabledAt }) {
+  return {
+    type: "user_removed", opId, targetUid, targetName: targetName || "",
+    removedBy: removedBy || "",
+    completedBy: completedBy || removedBy || "",
+    reason: reason || "team_removal",
+    authAccountDisabled: true,      // confirmed: this event follows a successful disable
+    authDisabledAt: authDisabledAt || null,
+    authAccountPreserved: true,     // Auth account disabled, not deleted
+    restorationAvailable: false,    // no one-click restore exists; re-onboarding is manual
+    at: FieldValue.serverTimestamp(),
+  };
+}
+async function writeAuditEvent(db, opId, fields) {
+  try { await db.collection("auditEvents").doc(opId).create(removalAuditEvent(opId, fields)); }
+  catch (e) { if (e.code !== 6) throw e; } // ALREADY_EXISTS → already audited
 }
 
 // A short, non-sensitive error code for records (never the message: it may carry data).
@@ -115,58 +137,108 @@ function safeErrorCode(e) {
   return (typeof c === "string" || typeof c === "number") ? String(c).slice(0, 60) : "error";
 }
 
-// Best effort: make a failed phase visible (op, profile, one audit event per phase).
-// Never masks the original error.
-async function recordFailure(db, opRef, { targetUid, phase, error, requestedBy, actor, reason }) {
-  const code = safeErrorCode(error);
-  const tries = [
-    opRef.update({ lastError: { phase, code, by: actor, at: FieldValue.serverTimestamp() }, updatedAt: FieldValue.serverTimestamp() }),
-    db.doc(`users/${targetUid}`).update({ removalState: "failed", removalFailedPhase: phase }),
-    db.collection("auditEvents").doc(`${opRef.id}_incomplete_${phase}`).create({
-      type: "user_removal_incomplete", opId: opRef.id, targetUid, phase, errorCode: code,
-      requestedBy: requestedBy || "", attemptedBy: actor || "", reason: reason || "team_removal",
-      at: FieldValue.serverTimestamp(),
-    }),
-  ];
-  await Promise.allSettled(tries);
+// How long a worker's claim lasts without progress. Longer than the callables'
+// 120 s timeout, so a live worker never loses it; a worker that died frees the op
+// for another admin after this.
+const LEASE_MS = 3 * 60 * 1000;
+const UNFINISHED = new Set(["in_progress", "failed"]);
+
+// This worker no longer owns the op (another admin's worker has it, or finished it).
+function supersededError() {
+  return Object.assign(new HttpsError("failed-precondition",
+    "Another admin is finishing this removal right now. Wait a minute, then refresh to see the result."), { removalSuperseded: true });
+}
+const owns = (op, worker) => !!op && !!op.lease && op.lease.owner === worker;
+
+/* Claim the op for this worker (transaction). A done op is terminal: nothing runs,
+   but an unfinished profile marker left from before is repaired here (no external
+   effects). Returns { done } | { op }. */
+async function claimOp({ db, opRef, userRef, worker, actor, now }) {
+  return db.runTransaction(async (tx) => {
+    const [os, ps] = await Promise.all([tx.get(opRef), tx.get(userRef)]);
+    if (!os.exists) throw new HttpsError("not-found", "There's no removal to finish for this account.");
+    const op = os.data();
+    const p = ps.exists ? ps.data() : null;
+    if (op.phase === "done") {
+      if (p && UNFINISHED.has(p.removalState)) tx.update(userRef, { removalState: "done", removalFailedPhase: FieldValue.delete() });
+      return { done: true, repaired: !!(p && UNFINISHED.has(p.removalState)) };
+    }
+    if (op.lease && op.lease.owner !== worker && op.lease.expiresAt > now()) throw supersededError();
+    const original = op.requestedBy || actor;
+    tx.update(opRef, {
+      lease: { owner: worker, by: actor, expiresAt: now() + LEASE_MS },
+      ...(op.lease && op.lease.owner !== worker ? { leaseTakeovers: FieldValue.increment(1) } : {}),
+      attempts: FieldValue.increment(1), lastAttemptBy: actor, lastAttemptAt: FieldValue.serverTimestamp(),
+      ...(actor && actor !== original ? { resumedBy: FieldValue.arrayUnion(actor) } : {}),
+    });
+    if (p && p.removalState !== "in_progress") tx.update(userRef, { removalState: "in_progress", removalFailedPhase: FieldValue.delete() });
+    return { op };
+  });
+}
+
+/* Move the op from `from` to `to` only if this worker still owns it and it is still
+   on `from` (transaction). Renews the lease. */
+async function advance({ db, opRef, worker, now }, from, to, extra = {}) {
+  await db.runTransaction(async (tx) => {
+    const op = (await tx.get(opRef)).data();
+    if (!owns(op, worker) || op.phase !== from) throw supersededError();
+    tx.update(opRef, { phase: to, ...extra, "lease.expiresAt": now() + LEASE_MS, updatedAt: FieldValue.serverTimestamp() });
+  });
+}
+
+// Best effort, and only while this worker still owns an unfinished op: make the
+// failure visible (op, profile, one audit event per phase) and release the claim so
+// another admin can retry at once. A stale worker's failure changes nothing.
+async function recordFailure({ db, opRef, userRef, targetUid, worker, actor, original, reason }, error) {
+  try {
+    await db.runTransaction(async (tx) => {
+      const os = await tx.get(opRef);
+      const op = os.exists ? os.data() : null;
+      if (!op || op.phase === "done" || !owns(op, worker)) return;
+      const auditRef = db.collection("auditEvents").doc(`${opRef.id}_incomplete_${op.phase}`);
+      const [ps, as] = await Promise.all([tx.get(userRef), tx.get(auditRef)]);
+      const code = safeErrorCode(error);
+      tx.update(opRef, { lastError: { phase: op.phase, code, by: actor, at: FieldValue.serverTimestamp() },
+        lease: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() });
+      if (ps.exists) tx.update(userRef, { removalState: "failed", removalFailedPhase: op.phase });
+      if (!as.exists) tx.create(auditRef, {
+        type: "user_removal_incomplete", opId: opRef.id, targetUid, phase: op.phase, errorCode: code,
+        requestedBy: original || "", attemptedBy: actor || "", reason: reason || "team_removal",
+        at: FieldValue.serverTimestamp(),
+      });
+    });
+  } catch (_) { /* never mask the original error */ }
 }
 
 /* Run the saga forward from whatever phase the op doc is on. Every step is
    idempotent; `disableAuthUser` is injected (defaults wired in removeUser.js) so
    the Firestore-only emulator tests can verify Auth-disable and simulate a crash.
-   `hooks.afterDisable` is a test seam for the crash-after-Auth-disable case;
-   `hooks.beforePhase(phase)` lets tests make a given phase fail.
+   Test seams: `hooks.afterDisable`, `hooks.beforePhase(phase)`, `hooks.afterChunk`,
+   `hooks.inCompletion` (runs inside the completion transaction), `now` (clock).
    `removedBy` is the admin running THIS call; the op's `requestedBy` stays the
-   decision maker for every record. */
+   decision maker for every record. Returns the phase reached ("done"). */
 async function runRemoval(args) {
   const { db, opRef, targetUid } = args;
-  const op = (await opRef.get()).data();
+  const now = args.now || (() => Date.now());
   const actor = args.removedBy || "";
-  const original = op.requestedBy || actor;
-  let phase = op.phase;
-  if (phase === "done") return phase;
+  const worker = `${actor || "server"}:${crypto.randomUUID()}`;
+  const userRef = db.doc(`users/${targetUid}`);
+  const claim = await claimOp({ db, opRef, userRef, worker, actor, now });
+  if (claim.done) return "done";
+  const ctx = { ...args, op: claim.op, actor, original: claim.op.requestedBy || actor, worker, now, userRef, reason: claim.op.reason };
   try {
-    return await runPhases({ ...args, op, actor, original });
+    return await runPhases(ctx);
   } catch (e) {
-    const now = (await opRef.get()).data() || {};
-    await recordFailure(db, opRef, { targetUid, phase: now.phase || phase, error: e, requestedBy: original, actor, reason: op.reason });
+    if (!(e && e.removalSuperseded)) await recordFailure(ctx, e);
     throw e;
   }
 }
 
-async function runPhases({ db, opRef, targetUid, targetName, disableAuthUser, hooks = {}, op, actor, original }) {
+async function runPhases(ctx) {
+  const { db, opRef, targetUid, targetName, disableAuthUser, hooks = {}, op, actor, original, worker, now, userRef } = ctx;
   let phase = op.phase;
   const name = op.targetName || targetName;
-  const userRef = db.doc(`users/${targetUid}`);
   const before = async (p) => { if (hooks.beforePhase) await hooks.beforePhase(p); };
-
-  // This attempt: who ran it (a resume by another admin is recorded, never replaces
-  // the decision maker), and the profile shows the removal as under way again.
-  await opRef.update({
-    attempts: FieldValue.increment(1), lastAttemptBy: actor, lastAttemptAt: FieldValue.serverTimestamp(),
-    ...(actor && actor !== original ? { resumedBy: FieldValue.arrayUnion(actor) } : {}),
-  });
-  await userRef.update({ removalState: "in_progress", removalFailedPhase: FieldValue.delete() }).catch((e) => { if (e.code !== 5) throw e; });
 
   if (phase === "validating") {
     await before("validating");
@@ -174,42 +246,50 @@ async function runPhases({ db, opRef, targetUid, targetName, disableAuthUser, ho
     // created by removeUser / rejectRegistration already tombstoned the profile in
     // the deciding transaction; it is only (re)applied if that didn't happen, and
     // always attributed to the decision maker.
-    const ps = await userRef.get();
-    const p = ps.exists ? ps.data() : null;
-    if (!p || p.status !== "removed" || p.disabled !== true) await userRef.set(buildTombstonePatch(original), { merge: true });
-    await disableAuthUser(targetUid);
+    await db.runTransaction(async (tx) => {
+      const [os, ps] = await Promise.all([tx.get(opRef), tx.get(userRef)]);
+      if (!owns(os.data(), worker) || os.data().phase !== "validating") throw supersededError();
+      const p = ps.exists ? ps.data() : null;
+      if (!p || p.status !== "removed" || p.disabled !== true) tx.set(userRef, buildTombstonePatch(original), { merge: true });
+    });
+    await disableAuthUser(targetUid);                       // external: never inside a transaction
     if (hooks.afterDisable) await hooks.afterDisable();
-    await opRef.update({ phase: "disabled", authDisabledAt: FieldValue.serverTimestamp(), authDisabledBy: actor, updatedAt: FieldValue.serverTimestamp() });
+    await advance(ctx, "validating", "disabled", { authDisabledAt: FieldValue.serverTimestamp(), authDisabledBy: actor });
     phase = "disabled";
   }
   if (phase === "disabled") {
     await before("disabled");
     await deleteAllTokens(db, targetUid);
-    await opRef.update({ phase: "tokens_cleared", updatedAt: FieldValue.serverTimestamp() });
+    await advance(ctx, "disabled", "tokens_cleared");
     phase = "tokens_cleared";
   }
   if (phase === "tokens_cleared") {
     await before("tokens_cleared");
     // The reassignment target is re-checked NOW (the op may be resumed long after it
     // was requested; the person may since have been disabled, removed, made QA or
-    // marked unavailable). Decided ONCE and stored on the op, so every chunk —
-    // including after a crash — applies the same decision. An ineligible target
-    // falls back to unassign (owner "Pending"), recorded as reassignFallback.
-    let decision = op.detachDecision;
-    if (!decision) {
-      const mode = (op.policy && op.policy.mode) || "unassign";
-      const toUid = (op.policy && op.policy.reassignToUid) || null;
-      decision = { mode: "unassign", targetUid: null, targetName: null };
+    // marked unavailable). Decided ONCE, in a transaction, and stored on the op, so
+    // every chunk and every worker — including after a crash or a takeover — applies
+    // the same decision. An ineligible target falls back to unassign (owner
+    // "Pending"), recorded as reassignFallback.
+    const decision = await db.runTransaction(async (tx) => {
+      const cur = (await tx.get(opRef)).data();
+      if (!owns(cur, worker) || cur.phase !== "tokens_cleared") throw supersededError();
+      if (cur.detachDecision) return cur.detachDecision;
+      const mode = (cur.policy && cur.policy.mode) || "unassign";
+      const toUid = (cur.policy && cur.policy.reassignToUid) || null;
+      let d = { mode: "unassign", targetUid: null, targetName: null };
       if (mode === "reassign" && toUid) {
-        const t = await db.doc(`users/${toUid}`).get();
+        const t = await tx.get(db.doc(`users/${toUid}`));
         const issue = reassignTargetIssue(t.exists ? t.data() : null);
-        if (issue) decision.fallback = issue[1];
-        else decision = { mode: "reassign", targetUid: toUid, targetName: (t.data().name) || op.resolvedTargetName || "" };
+        if (issue) d.fallback = issue[1];
+        else d = { mode: "reassign", targetUid: toUid, targetName: (t.data().name) || cur.resolvedTargetName || "" };
       }
-      await opRef.update({ detachDecision: decision, ...(decision.fallback ? { reassignFallback: decision.fallback } : {}), updatedAt: FieldValue.serverTimestamp() });
-    }
-    // Chunked, resumable detach from ACTIVE tasks (posted history preserved).
-    // A crash mid-detach keeps the phase here and resumes from the cursor.
+      tx.update(opRef, { detachDecision: d, ...(d.fallback ? { reassignFallback: d.fallback } : {}), "lease.expiresAt": now() + LEASE_MS, updatedAt: FieldValue.serverTimestamp() });
+      return d;
+    });
+    // Chunked, resumable detach from ACTIVE tasks (posted history preserved). Each
+    // chunk commits only while this worker owns the op and the cursor is where it
+    // left it, so a stale worker can't move it backwards.
     await detachTasks({
       db, opRef, userName: name,
       mode: decision.mode,
@@ -219,21 +299,32 @@ async function runPhases({ db, opRef, targetUid, targetName, disableAuthUser, ho
       removedUid: targetUid,
       resolvedTargetUid: decision.targetUid,
       hooks: { afterChunk: hooks.afterChunk },
+      ...(ctx.detachPage ? { page: ctx.detachPage } : {}),          // test seam: small chunks
+      verifyOp: (cur, expectedCursor) => {
+        if (!owns(cur, worker) || cur.phase !== "tokens_cleared" || (cur.taskCursor || null) !== (expectedCursor || null)) throw supersededError();
+        return { "lease.expiresAt": now() + LEASE_MS };
+      },
     });
-    await opRef.update({ phase: "tasks_detached", updatedAt: FieldValue.serverTimestamp() });
+    await advance(ctx, "tokens_cleared", "tasks_detached");
     phase = "tasks_detached";
   }
-  if (phase === "tasks_detached") {
+  if (phase === "tasks_detached" || phase === "audited") {
     await before("tasks_detached");
-    const fresh = (await opRef.get()).data() || {};
-    await writeAuditEvent(db, opRef.id, { targetUid, targetName: name, removedBy: original, completedBy: actor,
-      reason: op.reason, authDisabledAt: fresh.authDisabledAt || null });
-    await opRef.update({ phase: "audited", updatedAt: FieldValue.serverTimestamp() });
-    phase = "audited";
-  }
-  if (phase === "audited") {
-    await opRef.update({ phase: "done", completedAt: FieldValue.serverTimestamp(), completedBy: actor });
-    await userRef.update({ removalState: "done", removalFailedPhase: FieldValue.delete() }).catch((e) => { if (e.code !== 5) throw e; });
+    // Completion, atomically: the user_removed audit event (if not already written —
+    // an op from before this change may be at "audited"), the op done, the profile
+    // marker done. A failure here commits none of it.
+    await db.runTransaction(async (tx) => {
+      const auditRef = db.collection("auditEvents").doc(opRef.id);
+      const [os, as, ps] = await Promise.all([tx.get(opRef), tx.get(auditRef), tx.get(userRef)]);
+      const cur = os.data();
+      if (!owns(cur, worker) || (cur.phase !== "tasks_detached" && cur.phase !== "audited")) throw supersededError();
+      if (hooks.inCompletion) await hooks.inCompletion();
+      if (!as.exists) tx.create(auditRef, removalAuditEvent(opRef.id, {
+        targetUid, targetName: name, removedBy: original, completedBy: actor, reason: cur.reason, authDisabledAt: cur.authDisabledAt || null,
+      }));
+      tx.update(opRef, { phase: "done", completedAt: FieldValue.serverTimestamp(), completedBy: actor, lease: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() });
+      if (ps.exists) tx.update(userRef, { removalState: "done", removalFailedPhase: FieldValue.delete() });
+    });
     phase = "done";
   }
   return phase;
@@ -241,4 +332,5 @@ async function runPhases({ db, opRef, targetUid, targetName, disableAuthUser, ho
 
 module.exports = {
   removalOpId, validateCaller, validateTarget, buildTombstonePatch, deleteAllTokens, writeAuditEvent, runRemoval,
+  removalAuditEvent, LEASE_MS,
 };

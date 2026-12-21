@@ -152,9 +152,14 @@ async function rejectRegistrationCore({ database = db, callerUid, data = {}, now
     if (!isActiveAdmin(caller)) throw err("permission-denied", "Only an active admin can review registrations.");
     const target = ts.exists ? ts.data() : null;
     if (os.exists) {
-      // Retry of a block that already committed (or a removal under way): resume it.
-      if (os.data().reason === "registration_blocked") return { resume: true, targetName: os.data().targetName || "" };
-      throw err("failed-precondition", "This account is already being removed.");
+      // Retry of a block that already committed (or a removal under way): resume it —
+      // but only as the SAME decision. A block op records its application round; a
+      // request for another round is refused before anything resumes. An op from
+      // before rounds were stored (no `round`) is accepted as before.
+      const op = os.data();
+      if (op.reason !== "registration_blocked") throw err("failed-precondition", "This account is already being removed.");
+      if (expectedRound !== null && Number.isInteger(op.round) && op.round !== expectedRound) throw err("failed-precondition", STALE_ROUND);
+      return { resume: true, targetName: op.targetName || "" };
     }
     const issue = pendingTargetIssue(target);
     if (issue) throw err(issue[0], issue[1]);
@@ -184,6 +189,7 @@ async function rejectRegistrationCore({ database = db, callerUid, data = {}, now
   const phase = await runRemoval({
     db: database, opRef, targetUid, targetName: decided.targetName, removedBy: callerUid,
     disableAuthUser: deps.disableAuthUser || require("./removeUser").disableAuthUser, hooks: (deps.hooks && deps.hooks.saga) || {},
+    now: deps.now,
   });
   return { ok: true, blocked: true, phase, ...(decided.resume ? { resumed: true } : {}) };
 }

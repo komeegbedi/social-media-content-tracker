@@ -175,7 +175,7 @@ reports drift (read-only unless `--apply`).
   - deterministic ids and `create()` for audit events;
   - delivery leases;
   - quiz `submissionId`;
-  - the phased removal saga;
+  - the phased removal saga (owner-checked transitions under a bounded lease; atomic completion);
   - the notification id as the email idempotency key.
 - SSRF (`functions/linkMetadata.js`):
   - http(s) only, no credentials, default ports;
