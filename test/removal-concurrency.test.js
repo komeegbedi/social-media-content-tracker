@@ -160,7 +160,7 @@ test("concurrent completion and failure: whichever worker owns the removal decid
   await assertCompletedOnce("admin1");
 });
 
-test("the reassignment decision is made once and every worker applies the same one", async () => {
+test("the reassignment decision is made once and kept on record; a worker taking over re-checks the person before moving more work", async () => {
   await user("t1").set({ role: "member", status: "approved", name: "Tom Target" });
   await user("r1").set({ role: "member", status: "approved", name: "Rae Receiver", skills: ["shoot"], location: ["479"] });
   for (const id of ["ta", "tb"]) await db.collection("tasks").doc(id).set({ title: id, status: "In Progress", owner: "Tom Target", ownerUid: "t1", assigneeUids: ["t1"], support: [] });
@@ -172,12 +172,22 @@ test("the reassignment decision is made once and every worker applies the same o
   await g.arrived;
   const decided = (await get("adminOps/remove_t1")).detachDecision;
   assert.equal(decided.mode, "reassign");
+  assert.equal((await get("tasks/ta")).ownerUid, "r1");      // moved while they could take it
   await user("r1").update({ qa: true, skills: [] });        // the receiver can no longer take work
-  await removeUserCore({ database: db, callerUid: "admin2", targetUid: "t1", resumeOnly: true, deps: { disableAuthUser: auth.fn, detachPage: 1, now: clock(T0 + LEASE_MS + 1) } });
-  assert.deepEqual((await get("adminOps/remove_t1")).detachDecision, decided);   // not re-decided
-  for (const id of ["ta", "tb"]) assert.equal((await get(`tasks/${id}`)).ownerUid, "r1");
+  const r = await removeUserCore({ database: db, callerUid: "admin2", targetUid: "t1", resumeOnly: true, deps: { disableAuthUser: auth.fn, detachPage: 1, now: clock(T0 + LEASE_MS + 1) } });
+  const op = await get("adminOps/remove_t1");
+  assert.deepEqual(op.detachDecision, decided);             // not re-decided: the original decision stays on record
+  assert.equal((await get("tasks/ta")).ownerUid, "r1");      // completed work is not reverted
+  const tb = await get("tasks/tb");
+  assert.equal(tb.owner, "Pending");                         // the rest is left unassigned, not given to a QA reviewer
+  assert.deepEqual(tb.assigneeUids, []);
+  assert.match(r.reassignFallback, /QA reviewers/);
+  assert.deepEqual([r.reassignment.reassigned, r.reassignment.unassigned, r.reassignment.outcome], [1, 1, "partial"]);
   g.open();
   await assert.rejects(first, BUSY);
+  assert.equal(op.completedBy, "admin2");                    // attribution: finisher and decision maker
+  assert.equal((await get("auditEvents/remove_t1")).removedBy, "admin1");
+  assert.equal(auth.calls.length, 1);
 });
 
 /* ---- completion is atomic: audit event, op and profile marker together ---- */
@@ -254,4 +264,169 @@ test("block retries: same round resumes or reports done; another round is refuse
   assert.equal(legacy.phase, "done");
   assert.equal((await get("auditEvents/remove_p2")).removedBy, "admin1");
   assert.equal((await get("auditEvents/remove_p2")).completedBy, "admin2");
+});
+
+/* ---- the reassignment target is re-checked with every chunk of moved work ----
+   Tom (t1) is removed and his open work reassigned to Rae (r1), one task per chunk.
+   If Rae can no longer take production work part-way through, what was already
+   moved stays with her, the rest is left unassigned, the stop is recorded and the
+   admin is told only part was reassigned. Posted history and Tom's crew-only
+   spot are handled as always. */
+const QA_MSG = /QA reviewers/;
+async function seedTeamRemoval() {
+  await user("t1").set({ role: "member", status: "approved", name: "Tom Target" });
+  await user("r1").set({ role: "member", status: "approved", name: "Rae Receiver", skills: ["shoot"], available: true });
+  for (const id of ["ta", "tb", "tc"]) await db.collection("tasks").doc(id).set({ title: id, status: "In Progress", owner: "Tom Target", ownerUid: "t1", assigneeUids: ["t1"], support: [] });
+  await db.collection("tasks").doc("td").set({ title: "td", status: "Planned", owner: "Al Admin", ownerUid: "admin2", assigneeUids: ["admin2", "t1"], support: [{ name: "Tom Target", uid: "t1" }] });
+  await db.collection("tasks").doc("te").set({ title: "te", status: "Posted", owner: "Tom Target", ownerUid: "t1", assigneeUids: ["t1"], support: [] });
+}
+const removeTom = (callerUid, { args = {}, hooks = {}, now = clock(T0), auth = authFake() } = {}) =>
+  removeUserCore({ database: db, callerUid, targetUid: "t1", ...args, deps: { disableAuthUser: auth.fn, detachPage: 1, now, hooks } });
+const reassignArgs = { expectedStatus: "approved", policy: { mode: "reassign", reassignToUid: "r1" } };
+// After the first chunk (ta) commits, change Rae's profile.
+const afterFirstChunk = (change) => { let n = 0; return { afterChunk: async () => { if (++n === 1) await change(); } }; };
+async function assertPartial(r, reason) {
+  assert.equal((await get("tasks/ta")).ownerUid, "r1");                     // moved before the change: kept
+  assert.deepEqual((await get("tasks/ta")).assigneeUids, ["r1"]);
+  for (const id of ["tb", "tc"]) {
+    const t = await get(`tasks/${id}`);
+    assert.equal(t.owner, "Pending", id);
+    assert.equal(t.ownerUid, "", id);
+    assert.deepEqual(t.assigneeUids, [], `${id}: no production access for the ineligible person`);
+  }
+  const td = await get("tasks/td");                                         // crew-only spot: removed as always
+  assert.deepEqual(td.support, []);
+  assert.deepEqual(td.assigneeUids, ["admin2"]);
+  assert.deepEqual((await get("tasks/te")).assigneeUids, ["t1"]);           // Posted history untouched
+  const op = await get("adminOps/remove_t1");
+  assert.equal(op.detachDecision.mode, "reassign");                         // the original decision, on record
+  assert.equal(op.detachDecision.targetUid, "r1");
+  assert.match(op.reassignStopped.reason, reason);
+  assert.equal(op.reassignStopped.afterCursor, "ta");
+  assert.match(op.reassignFallback, reason);
+  assert.deepEqual(op.detachCounts, { reassigned: 1, unassigned: 2 });
+  assert.match(r.reassignFallback, reason);
+  assert.deepEqual(r.reassignment, { toUid: "r1", toName: "Rae Receiver", reassigned: 1, unassigned: 2, outcome: "partial", fallbackReason: op.reassignFallback });
+  const audit = await get("auditEvents/remove_t1");
+  assert.deepEqual(audit.reassignment, r.reassignment);                     // recorded once, with the outcome
+  assert.equal((await auditIds("t1")).filter((id) => id === "remove_t1").length, 1);
+}
+
+for (const [label, change, reason] of [
+  ["becomes a QA reviewer", { qa: true, skills: [] }, QA_MSG],
+  ["is disabled", { disabled: true }, /active team member/],
+  ["is removed", { status: "removed", disabled: true }, /active team member/],
+  ["is marked unavailable", { available: false }, /marked unavailable/],
+]) {
+  test(`the replacement ${label} during the removal: moved work stays, the rest is left unassigned and reported`, async () => {
+    await seedTeamRemoval();
+    const r = await removeTom("admin1", { args: reassignArgs, hooks: afterFirstChunk(() => user("r1").update(change)) });
+    assert.equal(r.phase, "done");
+    await assertPartial(r, reason);
+  });
+}
+
+test("the replacement's profile document deleted mid-removal counts as not found: the rest is left unassigned", async () => {
+  await seedTeamRemoval();
+  const r = await removeTom("admin1", { args: reassignArgs, hooks: afterFirstChunk(() => user("r1").delete()) });
+  await assertPartial(r, /wasn't found/);
+});
+
+test("the replacement stays eligible: every open task is reassigned, nothing is reported", async () => {
+  await seedTeamRemoval();
+  const r = await removeTom("admin1", { args: reassignArgs, hooks: afterFirstChunk(() => user("r1").update({ department: "Video" })) });
+  assert.equal(r.reassignFallback, undefined);
+  assert.deepEqual([r.reassignment.reassigned, r.reassignment.unassigned, r.reassignment.outcome], [3, 0, "all"]);
+  for (const id of ["ta", "tb", "tc"]) assert.deepEqual((await get(`tasks/${id}`)).assigneeUids, ["r1"], id);
+  const op = await get("adminOps/remove_t1");
+  assert.equal(op.reassignStopped, undefined);
+  assert.equal(op.reassignFallback, undefined);
+  assert.equal((await get("auditEvents/remove_t1")).reassignment.outcome, "all");
+});
+
+test("an unassign removal is unchanged and reports no reassignment", async () => {
+  await seedTeamRemoval();
+  const r = await removeTom("admin1", { args: { expectedStatus: "approved", policy: { mode: "unassign" } } });
+  assert.equal(r.reassignFallback, undefined);
+  assert.equal(r.reassignment, undefined);
+  for (const id of ["ta", "tb", "tc"]) assert.equal((await get(`tasks/${id}`)).owner, "Pending");
+  assert.deepEqual((await get("adminOps/remove_t1")).detachCounts, { unassigned: 3 });
+  assert.equal((await get("auditEvents/remove_t1")).reassignment, undefined);
+});
+
+test("worker takeover after a partial reassignment: earlier work is kept, the new worker re-checks, the cursor never moves back", async () => {
+  await seedTeamRemoval();
+  const g = gate();
+  const auth = authFake();
+  // admin 1 moves ta to Rae, then its worker stalls (and its claim lapses).
+  const first = removeTom("admin1", { args: reassignArgs, auth, hooks: afterFirstChunk(() => g.at()) });
+  await g.arrived;
+  await user("r1").update({ qa: true, skills: [] });
+  await assert.rejects(removeTom("admin2", { args: { resumeOnly: true }, auth, now: clock(T0 + 1000) }), BUSY);   // claim still live
+  const r = await removeTom("admin2", { args: { resumeOnly: true }, auth, now: clock(T0 + LEASE_MS + 1) });
+  assert.equal(r.phase, "done");
+  await assertPartial(r, QA_MSG);
+  const cursor = (await get("adminOps/remove_t1")).taskCursor;
+  g.open();                                                                  // the stale worker wakes up
+  await assert.rejects(first, BUSY);
+  const op = await get("adminOps/remove_t1");
+  assert.equal(op.taskCursor, cursor);
+  assert.equal(op.completedBy, "admin2");
+  assert.equal(op.leaseTakeovers, 1);
+  assert.equal((await get("auditEvents/remove_t1")).removedBy, "admin1");
+  assert.equal((await get("tasks/ta")).ownerUid, "r1");                     // the stale worker reverted nothing
+  assert.equal(auth.calls.length, 1);
+});
+
+test("once reassignment has stopped it stays stopped, even if the person becomes eligible again before a takeover", async () => {
+  await seedTeamRemoval();
+  const g = gate();
+  let n = 0;
+  // Chunk 1 (ta) reassigns; Rae becomes QA; chunk 2 (tb) records the stop; the worker stalls.
+  const first = removeTom("admin1", { args: reassignArgs, hooks: { afterChunk: async () => {
+    n++;
+    if (n === 1) await user("r1").update({ qa: true, skills: [] });
+    if (n === 2) await g.at();
+  } } });
+  await g.arrived;
+  assert.equal((await get("adminOps/remove_t1")).reassignStopped.afterCursor, "ta");
+  await user("r1").update({ qa: false, skills: ["shoot"] });               // eligible again
+  const r = await removeTom("admin2", { args: { resumeOnly: true }, now: clock(T0 + LEASE_MS + 1) });
+  await assertPartial(r, QA_MSG);                                           // tc still left unassigned
+  g.open();
+  await assert.rejects(first, BUSY);
+});
+
+test("a profile change racing a chunk: it waits for the chunk's transaction, so that chunk is judged on one consistent profile", async () => {
+  await seedTeamRemoval();
+  let written = false, profileWrite = null, sawWriteDuringChunk = null;
+  const hooks = { inChunk: async ({ attempt, effective }) => {
+    if (profileWrite || effective !== "reassign" || attempt !== 1) return;
+    // While chunk 1's transaction (which has read Rae's profile) is open, an admin
+    // makes Rae a QA reviewer.
+    profileWrite = user("r1").update({ qa: true, skills: [] }).then(() => { written = true; });
+    await new Promise((res) => setTimeout(res, 300));
+    sawWriteDuringChunk = written;
+  } };
+  const r = await removeTom("admin1", { args: reassignArgs, hooks });
+  await profileWrite;
+  assert.equal(sawWriteDuringChunk, false);                                 // held back until the chunk committed
+  assert.equal((await get("users/r1")).qa, true);                            // and then applied
+  await assertPartial(r, QA_MSG);                                           // ta under the old profile, the rest under the new
+});
+
+test("re-running a completed partial removal changes nothing and reports the same outcome", async () => {
+  await seedTeamRemoval();
+  const first = await removeTom("admin1", { args: reassignArgs, hooks: afterFirstChunk(() => user("r1").update({ qa: true, skills: [] })) });
+  const before = await get("adminOps/remove_t1");
+  const auth = authFake();
+  const again = await removeTom("admin2", { args: { resumeOnly: true }, auth });
+  assert.equal(again.alreadyDone, true);
+  assert.deepEqual(again.reassignment, first.reassignment);
+  assert.equal(again.reassignFallback, first.reassignFallback);
+  const after = await get("adminOps/remove_t1");
+  assert.deepEqual(after.detachCounts, before.detachCounts);
+  assert.equal(after.taskCursor, before.taskCursor);
+  assert.equal(auth.calls.length, 0);
+  await assertPartial(first, QA_MSG);
 });

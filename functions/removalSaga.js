@@ -113,8 +113,9 @@ async function deleteAllTokens(db, uid) {
 // the Auth account WAS disabled (`authAccountDisabled`, `authDisabledAt`), tokens
 // cleared and tasks detached. `removedBy` is the deciding admin; `completedBy` is
 // whoever ran this final step (differs only when another admin resumed it).
-function removalAuditEvent(opId, { targetUid, targetName, removedBy, completedBy, reason, authDisabledAt }) {
+function removalAuditEvent(opId, { targetUid, targetName, removedBy, completedBy, reason, authDisabledAt, reassignment }) {
   return {
+    ...(reassignment ? { reassignment } : {}),
     type: "user_removed", opId, targetUid, targetName: targetName || "",
     removedBy: removedBy || "",
     completedBy: completedBy || removedBy || "",
@@ -124,6 +125,23 @@ function removalAuditEvent(opId, { targetUid, targetName, removedBy, completedBy
     authAccountPreserved: true,     // Auth account disabled, not deleted
     restorationAvailable: false,    // no one-click restore exists; re-onboarding is manual
     at: FieldValue.serverTimestamp(),
+  };
+}
+// What happened to a reassignment request, from the op: how many owner slots went
+// to the chosen person and how many were left unassigned because they could no
+// longer take the work (decided before the move, or part-way through it). null
+// for an unassign removal.
+function reassignmentSummary(op) {
+  if (!op || !op.policy || op.policy.mode !== "reassign") return null;
+  const c = op.detachCounts || {};
+  const reassigned = c.reassigned || 0;
+  const unassigned = c.unassigned || 0;
+  const fallbackReason = op.reassignFallback || null;
+  return {
+    toUid: op.policy.reassignToUid || null, toName: op.resolvedTargetName || "",
+    reassigned, unassigned,
+    outcome: !fallbackReason ? "all" : reassigned > 0 ? "partial" : "none",
+    fallbackReason,
   };
 }
 async function writeAuditEvent(db, opId, fields) {
@@ -267,10 +285,12 @@ async function runPhases(ctx) {
     await before("tokens_cleared");
     // The reassignment target is re-checked NOW (the op may be resumed long after it
     // was requested; the person may since have been disabled, removed, made QA or
-    // marked unavailable). Decided ONCE, in a transaction, and stored on the op, so
-    // every chunk and every worker — including after a crash or a takeover — applies
-    // the same decision. An ineligible target falls back to unassign (owner
-    // "Pending"), recorded as reassignFallback.
+    // marked unavailable). The decision is made ONCE, in a transaction, and stored
+    // on the op as the record of what was decided (never rewritten). An ineligible
+    // target falls back to unassign (owner "Pending"), recorded as reassignFallback.
+    // A "reassign" decision is not a licence to keep assigning: every chunk re-checks
+    // the target in its own transaction (detachTasks) and, once the person can no
+    // longer take the work, the rest is left unassigned (reassignStopped).
     const decision = await db.runTransaction(async (tx) => {
       const cur = (await tx.get(opRef)).data();
       if (!owns(cur, worker) || cur.phase !== "tokens_cleared") throw supersededError();
@@ -298,7 +318,7 @@ async function runPhases(ctx) {
       // reassignment target's uid so assigneeUids stays correct after removal.
       removedUid: targetUid,
       resolvedTargetUid: decision.targetUid,
-      hooks: { afterChunk: hooks.afterChunk },
+      hooks: { afterChunk: hooks.afterChunk, inChunk: hooks.inChunk },
       ...(ctx.detachPage ? { page: ctx.detachPage } : {}),          // test seam: small chunks
       verifyOp: (cur, expectedCursor) => {
         if (!owns(cur, worker) || cur.phase !== "tokens_cleared" || (cur.taskCursor || null) !== (expectedCursor || null)) throw supersededError();
@@ -321,6 +341,7 @@ async function runPhases(ctx) {
       if (hooks.inCompletion) await hooks.inCompletion();
       if (!as.exists) tx.create(auditRef, removalAuditEvent(opRef.id, {
         targetUid, targetName: name, removedBy: original, completedBy: actor, reason: cur.reason, authDisabledAt: cur.authDisabledAt || null,
+        reassignment: reassignmentSummary(cur),
       }));
       tx.update(opRef, { phase: "done", completedAt: FieldValue.serverTimestamp(), completedBy: actor, lease: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() });
       if (ps.exists) tx.update(userRef, { removalState: "done", removalFailedPhase: FieldValue.delete() });
@@ -332,5 +353,5 @@ async function runPhases(ctx) {
 
 module.exports = {
   removalOpId, validateCaller, validateTarget, buildTombstonePatch, deleteAllTokens, writeAuditEvent, runRemoval,
-  removalAuditEvent, LEASE_MS,
+  removalAuditEvent, reassignmentSummary, LEASE_MS,
 };
