@@ -6,7 +6,7 @@
    node --test doesn't transform JSX, so components are built with
    React.createElement. jsdom globals are installed BEFORE React is imported.
    Run: node --test src/nav.integration.test.js */
-import { test, beforeEach } from "node:test";
+import { test, beforeEach, after } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 
@@ -18,7 +18,16 @@ const dom = new JSDOM(
 const g = globalThis;
 g.window = dom.window;
 g.document = dom.window.document;
-g.navigator = dom.window.navigator;
+// Node 21+ has its own read-only `navigator` global (a configurable getter), so a
+// plain assignment throws there. Install jsdom's with defineProperty instead, and
+// put the original back when this file's tests finish.
+const originalNavigator = Object.getOwnPropertyDescriptor(g, "navigator");
+Object.defineProperty(g, "navigator", { value: dom.window.navigator, configurable: true, writable: true, enumerable: true });
+assert.equal(g.navigator, dom.window.navigator, "jsdom's navigator is the one installed");
+after(() => {
+  if (originalNavigator) Object.defineProperty(g, "navigator", originalNavigator);
+  else delete g.navigator;
+});
 for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame"])
   if (!g[k]) g[k] = dom.window[k];
 g.IS_REACT_ACT_ENVIRONMENT = true;
