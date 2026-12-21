@@ -54,7 +54,7 @@ import {
   usePendingCleanup, pathsUsingCourse, coursesRecommending, fetchVideoMetadata, loadCourseWorkspace,
   useGuides, useGuideDrafts, setCategoryGuideOrder, loadGuideWorkspace, publishGuideDraft,
 } from "./academyData.js";
-import { CATEGORY_TEXT_FIELDS, CATEGORY_FIELD_LABELS, storedCategoryText, categoryTextOf, changedCategoryFields, baselineAfterSave, reconcileCategoryForm, resolveCategoryConflict } from "./academyCategoryEdit.js";
+import { CATEGORY_TEXT_FIELDS, CATEGORY_FIELD_LABELS, storedCategoryText, categoryTextOf, changedCategoryFields, baselineAfterSubmittedSave, reconcileCategoryForm, resolveCategoryConflict } from "./academyCategoryEdit.js";
 import { categoryReadState } from "./academyBootstrap.js";
 import { StarterCategoriesSetup, CategoryReadError } from "./academyCategorySetup.jsx";
 import { categoryCourseGroups, readinessOf, runCategoryPublish, outcomeSummary } from "./academyBulkPublish.js";
@@ -393,6 +393,9 @@ export function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
   // AC-02: the record's text the form was last reconciled with. A save writes only the
   // fields changed against it, and a field someone else changed meanwhile is a conflict.
   const baseRef = useRef(null);
+  const recRef = useRef(rec); recRef.current = rec;
+  // The fields the save now running submitted (null when none runs): see adoptRemote.
+  const inflightRef = useRef(null);
   const online = useOnline();
   useEffect(() => {
     if (f) return;
@@ -401,13 +404,21 @@ export function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
   }, [rec, routeId, f]);
   // Another admin's newer text: fields this admin hasn't touched follow it; fields being
   // edited keep this admin's text (a save then reports the conflict instead of hiding it).
-  useEffect(() => {
-    if (!rec || !baseRef.current || !fRef.current) return;
-    const r = reconcileCategoryForm(baseRef.current, fRef.current, rec);
+  // While a save runs, the fields it submitted are left alone (the record may already show
+  // that save's own value); persistOnce reconsiders them when the save returns.
+  const adoptRemote = useCallback((opts) => {
+    const r0 = recRef.current;
+    if (!r0 || !baseRef.current || !fRef.current) return;
+    const r = reconcileCategoryForm(baseRef.current, fRef.current, r0, opts);
     if (!r) return;
     const adopted = Object.keys(r.base).filter((k) => r.base[k] !== baseRef.current[k]);
-    baseRef.current = r.base;
-    setF((x) => ({ ...x, ...Object.fromEntries(adopted.map((k) => [k, r.form[k]])) }));
+    const patch = Object.fromEntries(adopted.map((k) => [k, r.form[k]]));
+    baseRef.current = r.base; fRef.current = { ...fRef.current, ...patch };
+    setF((x) => ({ ...x, ...patch }));
+  }, []);
+  useEffect(() => {
+    const busy = inflightRef.current;
+    adoptRemote(busy ? { fields: CATEGORY_TEXT_FIELDS.filter((k) => !busy.includes(k)) } : undefined);
   }, [rec]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Create the record (private, hidden) once — on a name, a cover, or "Add course".
@@ -433,23 +444,39 @@ export function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
     const cur = fRef.current; if (!cur) return;
     if (!idRef.current && !cur.name.trim()) { setSave({ state: "idle" }); return; }       // nothing to keep yet
     setSave({ state: "saving" });
+    let submitted = [];
+    // the save is over: reconsider the fields it held back from the listener
+    const settle = (opts) => { if (!inflightRef.current) return; inflightRef.current = null; adoptRemote({ fields: submitted, ...opts }); };
     try {
       const cid = await ensure();
-      const sent = { ...fRef.current };
-      const res = await saveCategoryText(me, cid, { base: baseRef.current, values: sent });
+      // Snapshot what this save is planned from and what it submits BEFORE awaiting it:
+      // meanwhile the listener can reconcile other fields and the admin can keep typing.
+      const base0 = { ...baseRef.current }, sent = { ...fRef.current };
+      submitted = changedCategoryFields(base0, sent);
+      inflightRef.current = submitted;
+      const res = await saveCategoryText(me, cid, { base: base0, values: sent });
       if (res.ok) {
-        baseRef.current = baselineAfterSave(baseRef.current, sent);
-        setSave(timer.current ? { state: "pending" } : { state: "saved" });              // typed meanwhile: its own timer saves it
+        baseRef.current = baselineAfterSubmittedSave(baseRef.current, base0, sent);
+        // a newer value someone else wrote to a submitted field during the save; the
+        // record still showing the pre-save value is the listener not having caught up
+        settle({ stale: Object.fromEntries(submitted.map((k) => [k, base0[k]])) });
+        // "Saved" only when nothing typed meanwhile is still unsaved (its timer or a
+        // queued save carries it)
+        const unsaved = timer.current || changedCategoryFields(baseRef.current, fRef.current).length;
+        setSave(unsaved ? { state: "pending" } : { state: "saved" });
       } else if (res.reason === "conflict") {
+        settle({ fields: submitted.filter((k) => !res.conflicts.some((c) => c.key === k)) });
         setSave({ state: "conflict", conflicts: res.conflicts });                        // nothing written; the text stays
       } else {
+        settle();
         setSave({ state: "error", message: "this category no longer exists. It may have been deleted" });
       }
     } catch (e) {
+      settle();
       // in words, never a raw server error; a save that failed for lack of a connection retries on reconnect
       setSave({ state: "error", message: saveErrorText(e?.message), retryOnline: e?.code === "unavailable" });
     }
-  }, [ensure, me]);
+  }, [ensure, me, adoptRemote]);
   // One save at a time: a second save planned while the first is still running would see
   // the first one's write as "someone else's" change.
   const saving = useRef(Promise.resolve());
