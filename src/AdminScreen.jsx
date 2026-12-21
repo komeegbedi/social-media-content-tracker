@@ -405,6 +405,7 @@ function AdminOverview({ tasks, users, h, reg, onGoContent, onGoPeople, onGoImpo
   const health = adminHealth(tasks, users);
   const attention = adminNeedsAttention(tasks);
   const pending = users.filter(u => u.status === "pending");
+  const decision = usePendingDecision(reg);
   const ready = adminReadyToMove(tasks);
   const activity = recentActivity(tasks, 6);
   const events = upcomingEvents(3);
@@ -506,8 +507,9 @@ function AdminOverview({ tasks, users, h, reg, onGoContent, onGoPeople, onGoImpo
             ? <div className="sb-empty compact">No one is waiting to be approved.</div>
             : <div className="sb-prowlist">{pending.map(u => (
                 <PendingRow key={u.id} u={u} tasks={tasks}
-                  onReview={()=>onEditUser(u)} reg={reg} onAssignSuggested={onAssignSuggested} />
+                  onReview={()=>onEditUser(u)} onDecide={(kind)=>decision.open(u, kind)} onAssignSuggested={onAssignSuggested} />
               ))}</div>}
+          {decision.dialog}
         </section>
 
         {/* Upcoming — events + whether they have content yet. */}
@@ -685,10 +687,7 @@ function TrashRow({ r, onRestoreTask }) {
      Review & approve · Reject application (normal: they keep their sign-in and can
      ask again after the waiting period) · Reject and block (destructive: the
      account is removed and can't sign in again; needs an explicit confirmation). */
-function PendingRow({ u, tasks, focus, onReview, reg, onAssignSuggested }) {
-  // null | { kind: "reject" | "block", round }: the application round is captured when the
-  // dialog opens, so the decision stays about that round even if the row updates meanwhile.
-  const [confirm, setConfirm] = useState(null);
+function PendingRow({ u, tasks, focus, onReview, onDecide, onAssignSuggested }) {
   // Arrived from a "waiting for approval" notification (…&user=<id>): scroll this
   // exact person into view and flash them once so they're impossible to miss.
   const rowRef = useRef(null);
@@ -714,13 +713,30 @@ function PendingRow({ u, tasks, focus, onReview, reg, onAssignSuggested }) {
       <button className="sb-btn green compact" onClick={onReview}>Review</button>
       <KebabMenu items={[
         { label:"Review & approve", onClick:onReview },
-        { label:"Reject application", onClick:()=>setConfirm({ kind:"reject", round: applicationRoundOf(u) }) },
-        { label:"Reject and block", danger:true, onClick:()=>setConfirm({ kind:"block", round: applicationRoundOf(u) }) },
+        { label:"Reject application", onClick:()=>onDecide("reject") },
+        { label:"Reject and block", danger:true, onClick:()=>onDecide("block") },
       ]} />
-      {confirm && confirm.kind==="reject" && <RejectApplicationDialog user={u} onConfirm={(opts)=>reg.reject(u, { ...opts, expectedRound: confirm.round })} onClose={()=>setConfirm(null)} />}
-      {confirm && confirm.kind==="block" && <BlockApplicationDialog user={u} onConfirm={(opts)=>reg.block(u, { ...opts, expectedRound: confirm.round })} onClose={()=>setConfirm(null)} />}
     </div>
   );
+}
+
+/* The reject / block confirmation for a pending row, held ABOVE the row list. A
+   decision takes the person out of the queue as soon as it commits (a block's
+   removal steps run after that, in the same call), so a dialog inside the row
+   would unmount before the call settles and its result — success or failure —
+   would reach nobody. Here it stays open until the call settles: it closes on
+   success, or shows why it failed and offers a retry. The person and the
+   application round are captured when the dialog opens. */
+function usePendingDecision(reg) {
+  // null | { user, kind: "reject" | "block", round }
+  const [decision, setDecision] = useState(null);
+  const open = (u, kind) => setDecision({ user: u, kind, round: applicationRoundOf(u) });
+  const close = () => setDecision(null);
+  const d = decision;
+  const dialog = !d ? null
+    : d.kind === "reject" ? <RejectApplicationDialog key={`reject-${d.user.id}`} user={d.user} onConfirm={(opts)=>reg.reject(d.user, { ...opts, expectedRound: d.round })} onClose={close} />
+    : <BlockApplicationDialog key={`block-${d.user.id}`} user={d.user} onConfirm={(opts)=>reg.block(d.user, { ...opts, expectedRound: d.round })} onClose={close} />;
+  return { open, dialog };
 }
 
 /* Reject application: the normal decision. Copy states exactly what happens. The
@@ -890,6 +906,7 @@ export function AdminPeople({ users, tasks, focusUser, onEditUser, reg, onRemove
   const searching = q.trim().length > 0;
 
   const pending = users.filter(u => u.status === "pending");
+  const decision = usePendingDecision(reg);
   const rejected = users.filter(u => u.status === "rejected" && u.disabled !== true);
   const unfinished = users.filter(u => unfinishedRemovalOf(u));
   const allApproved = users.filter(u => u.status === "approved" || u.role === "admin");
@@ -910,10 +927,11 @@ export function AdminPeople({ users, tasks, focusUser, onEditUser, reg, onRemove
         <div className="sb-prowlist" style={{marginBottom:18}}>
           {pending.map(u => (
             <PendingRow key={u.id} u={u} tasks={tasks} focus={u.id===focusUser}
-              onReview={()=>onEditUser(u)} reg={reg} onAssignSuggested={onAssignSuggested} />
+              onReview={()=>onEditUser(u)} onDecide={(kind)=>decision.open(u, kind)} onAssignSuggested={onAssignSuggested} />
           ))}
         </div>
       </>}
+      {decision.dialog}
 
       {/* Rejected applications — kept out of the queue; an admin can return one at any time. */}
       {rejected.length>0 && <RejectedApplications users={rejected} reg={reg} />}
