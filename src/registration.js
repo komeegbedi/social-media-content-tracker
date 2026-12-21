@@ -98,6 +98,46 @@ export function removalOutcomeText(data, done = "Removed from team") {
   return { text: `${done}. Their tasks were left unassigned: ${why}.`, warn: true };
 }
 
+/* Sign-in failures in words (Login). `isNetwork` is the caller's connectivity check.
+   REG-13: an account whose sign-in has been turned off (a blocked applicant or a
+   removed member — Firebase answers "user-disabled") gets its own message instead of
+   "Something went wrong". It never says WHY (blocked, removed, rejected) and never
+   names the account, so it gives nothing away beyond "this account can't sign in";
+   the rules and callables keep refusing such an account whatever the client shows. */
+export function signInErrorText(e, isNetwork = false) {
+  const c = (e && e.code) || "";
+  if (isNetwork) return "Unable to connect right now. Please check your internet connection and try again.";
+  if (c.includes("invalid-credential") || c.includes("wrong-password") || c.includes("user-not-found"))
+    return "Email or password isn't right.";
+  if (c.includes("user-disabled"))
+    return "We couldn't sign you in with this account. If you think this is a mistake, contact your creative team lead.";
+  if (c.includes("email-already-in-use")) return "That email already has an account. Try signing in.";
+  if (c.includes("weak-password")) return "Password should be at least 6 characters.";
+  if (c.includes("invalid-email")) return "That doesn't look like a valid email.";
+  if (c.includes("too-many-requests")) return "Too many attempts. Please wait a moment and try again.";
+  if (c.includes("popup-closed") || c.includes("cancelled-popup")) return "Google sign-in was cancelled.";
+  if (c.includes("popup-blocked")) return "Your browser blocked the sign-in window. Allow pop-ups for this site, or use email sign-in.";
+  // Safari/iOS storage-partitioning: the OAuth handoff lost its state. Retrying
+  // in the same tab usually clears it; email sign-in always works.
+  if (c.includes("missing-initial-state") || /missing initial state/i.test((e && e.message) || ""))
+    return "Google sign-in couldn't complete on this browser. Please tap it again, or sign in with email.";
+  return "Something went wrong. Please try again.";
+}
+
+/* Removing a team member, with the app-level feedback (RM-02). The dialog stays open on
+   a failure and shows the reason in words next to the admin's choice, so a failure only
+   clears the "Removing…" banner — it never adds a second, generic error. A success says
+   "Removed from team", or warns when only part of the work could be reassigned. */
+export async function removeWithFeedback({ call, payload, showPending, flash, clear }) {
+  showPending("Removing from team…");
+  let res;
+  try { res = await call(payload); }
+  catch (e) { clear(); throw e; }
+  const out = removalOutcomeText(res && res.data);
+  flash(out.text, out.warn ? "err" : "ok");
+  return res;
+}
+
 /* The admin's registration actions. Each calls its server callable and, on failure,
    THROWS an Error whose message is already in words (registrationErrorText) — so the
    confirmation dialog stays open, shows why and offers a retry (the server side is

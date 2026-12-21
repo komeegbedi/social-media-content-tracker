@@ -41,7 +41,7 @@ import { upcomingEvents, searchEvents, isoDate, seriesFromDoc, seriesCadenceLabe
 import { planTransition, workflowCapability, retryTransitionOnce } from "./workflowTransition";
 import { editorSnapshot, planTaskEdit, acceptTheirs, EDITOR_FIELD_LABELS } from "./taskEdit.js";
 import { userForm, userPayload, planUserSave, userSaveErrorText } from "./userEdit.js";
-import { accessScreenFor, reapplyState, registrationErrorText, makeRegistrationActions, applicationRoundOf, removalOutcomeText } from "./registration.js";
+import { accessScreenFor, reapplyState, registrationErrorText, makeRegistrationActions, applicationRoundOf, removeWithFeedback, signInErrorText } from "./registration.js";
 import { initFieldState, reconcileFieldState, editField, planFieldSave, settleFieldSave, saveConfirmed, hasUnsavedFieldEdits, pendingLinkEdits, linkView,
   markLinksSaved, classifySaveError, SAVE_ERROR_TEXT, LINK_KEYS } from "./taskFieldSave.js";
 import { useNotifications, NOTIF_META, NOTIF_FALLBACK, PREF_TYPES, NOTIF_SECTIONS, effectivePrefs, timeAgo } from "./notifications";
@@ -79,6 +79,7 @@ import { clearAcademySession } from "./academyCache.js";
 import { Toggle, Switch, PasswordField } from "./controls.jsx";
 export { Toggle } from "./controls.jsx";   // re-export so AdminScreen keeps importing it from here
 import { migrate, titleFor, hasOverlay, openComposeNew, withParams, PARAM, notificationDestination } from "./nav.js";
+import { focusAfterRouteChange } from "./routeFocus.js";
 
 /* The admin dashboard is a lazy-loaded chunk (React.lazy). It's only rendered for
    an admin who opens the Admin tab, so non-admins never download it. */
@@ -866,7 +867,7 @@ export function useUnsavedGuard(isDirty, onClose) {
       cancelLabel="Keep editing" confirmLabel="Leave without saving"
       onConfirm={onClose} onClose={() => setLeaving(false)} />
   ) : null;
-  return { requestClose, leaveGuard };
+  return { requestClose, leaveGuard, leaving };
 }
 
 /* Router-aware unsaved guard for URL-backed editors (the content editor).
@@ -1061,7 +1062,7 @@ function Loading({ label = "Loading IFC Creatives Board…" }) {
 /* ===================================================================
    LOGIN  (email/password + register + Google)
    =================================================================== */
-function Login({ online = true }) {
+export function Login({ online = true }) {
   useEffect(() => setView("login"), []);
   const [mode, setMode] = useState("signin"); // signin | register
   const [name, setName] = useState("");
@@ -1074,23 +1075,8 @@ function Login({ online = true }) {
   const [showPw, setShowPw] = useState(false);
   const emailRef = useRef(null);
 
-  const friendly = (e) => {
-    const c = (e && e.code) || "";
-    if (isNetworkError(e)) return "Unable to connect right now. Please check your internet connection and try again.";
-    if (c.includes("invalid-credential") || c.includes("wrong-password") || c.includes("user-not-found"))
-      return "Email or password isn't right.";
-    if (c.includes("email-already-in-use")) return "That email already has an account. Try signing in.";
-    if (c.includes("weak-password")) return "Password should be at least 6 characters.";
-    if (c.includes("invalid-email")) return "That doesn't look like a valid email.";
-    if (c.includes("too-many-requests")) return "Too many attempts. Please wait a moment and try again.";
-    if (c.includes("popup-closed") || c.includes("cancelled-popup")) return "Google sign-in was cancelled.";
-    if (c.includes("popup-blocked")) return "Your browser blocked the sign-in window. Allow pop-ups for this site, or use email sign-in.";
-    // Safari/iOS storage-partitioning: the OAuth handoff lost its state. Retrying
-    // in the same tab usually clears it; email sign-in always works.
-    if (c.includes("missing-initial-state") || /missing initial state/i.test((e && e.message) || ""))
-      return "Google sign-in couldn't complete on this browser. Please tap it again, or sign in with email.";
-    return "Something went wrong. Please try again.";
-  };
+  // In words for every sign-in failure (signInErrorText in registration.js).
+  const friendly = (e) => signInErrorText(e, isNetworkError(e));
 
   const doEmail = async () => {
     setErr(""); setOk(""); setEmailErr("");
@@ -1145,7 +1131,7 @@ function Login({ online = true }) {
 
         <div className="sb-lcard">
           <div className="sb-lcardhd">{mode === "register" ? "Create your account" : "Welcome back"}</div>
-          {err && <div className="sb-lerr">{err}</div>}
+          {err && <div className="sb-lerr" role="alert">{err}</div>}
           {ok && <div className="sb-lok">{ok}</div>}
 
           <button className="sb-gbtn" onClick={doGoogle} disabled={busy}>
@@ -1475,14 +1461,16 @@ function Board({ profile, isAdmin }) {
   // A11y: on a genuine PAGE navigation (pathname change, no overlay open), move
   // focus to the main region so keyboard/SR focus is never stranded on a link
   // in the page we just left. Skipped while an overlay is up — the overlay owns
-  // focus (its Portal traps it and restores to the trigger on close).
+  // focus (its Portal traps it and restores to the trigger on close). Closing the
+  // task drawer keeps that restored focus, falling back to the task's card
+  // (focusAfterRouteChange in routeFocus.js).
   const contentRef = useRef(null);
   const focusPath = useRef(R.location.pathname);
   useEffect(() => {
-    if (focusPath.current === R.location.pathname) return;   // overlay/filter change
+    const prev = focusPath.current;
+    if (prev === R.location.pathname) return;   // overlay/filter change
     focusPath.current = R.location.pathname;
-    if (nav.screen !== "content" && !hasOverlay(nav.overlay))
-      contentRef.current?.focus({ preventScroll: true });
+    focusAfterRouteChange(prev, { stayPut: nav.screen === "content" || hasOverlay(nav.overlay), main: contentRef.current });
   }, [R.location.pathname, nav.screen]);
 
   // Global search shortcuts: "/" or ⌘K / Ctrl+K from anywhere (but not while
@@ -1979,17 +1967,14 @@ function Board({ profile, isAdmin }) {
   // profile directly — that's all trusted backend work. NOTE: this is recoverable in
   // theory (the Auth account is disabled, not deleted) but NOT operationally
   // reversible — there is no restore callable and email/prefs are stripped.
-  const removeUserWithTasks = async (user, { mode, target } = {}) => {
-    const call = (p) => callFunction("removeUser", p);
-    let res = null;
-    await withFeedback(
-      call({ targetUid: user.id, expectedStatus: "approved", policy: { mode: mode || "unassign", reassignToUid: mode === "reassign" ? target : undefined } }).then((r) => { res = r; }),
-      "Removed from team", "Removing from team…");
-    // The chosen person could no longer take the work when it was moved (server
-    // re-check, before or part-way through): the rest was left needing an owner.
-    const out = removalOutcomeText(res && res.data);
-    if (out.warn) flashBanner(out.text, "err");
-  };
+  // A failure is shown by the removal dialog itself (the reason, next to the choice); a
+  // partial reassignment (the chosen person could no longer take the work part-way
+  // through) is a warning. See removeWithFeedback in registration.js.
+  const removeUserWithTasks = (user, { mode, target } = {}) => removeWithFeedback({
+    call: (p) => callFunction("removeUser", p),
+    payload: { targetUid: user.id, expectedStatus: "approved", policy: { mode: mode || "unassign", reassignToUid: mode === "reassign" ? target : undefined } },
+    showPending, flash: flashBanner, clear: () => setBanner(null),
+  });
 
   /* ---- bulk-assign imported "Pending" tasks to a newly-matched user ---- */
   const assignSuggested = async (user) => {
@@ -3523,7 +3508,7 @@ function TaskCard({ t, me, onClick }) {
   // Mobile-first card: title · status · due · next · avatars.
   const admin = useContext(TaskAdminContext);   // admin quick-actions on the card
   return (
-    <div className="sb-task sb-task-act" role="button" tabIndex={0} onClick={onClick}
+    <div className="sb-task sb-task-act" role="button" tabIndex={0} onClick={onClick} data-task-id={t.id}
       onKeyDown={(e)=>{ if(e.key==="Enter"||e.key===" "){ e.preventDefault(); onClick(); } }}>
       <div className="row1">
         <span className="title" dir="auto">{t.title}</span>
@@ -4945,7 +4930,16 @@ export function UserEditor({ user, onClose, onSave, onApprove }) {
   const SK = ["shoot","edit","coordinate","design","shadow"];
   const initial = useRef(JSON.stringify(f));
   const isDirty = JSON.stringify(f) !== initial.current;
-  const { requestClose, leaveGuard } = useUnsavedGuard(isDirty, onClose);
+  const { requestClose, leaveGuard, leaving } = useUnsavedGuard(isDirty, onClose);
+  // Escape closes the editor the way ✕ does, asking first when there are unsaved
+  // changes. While "Leave without saving?" is up, Escape belongs to that dialog
+  // (Keep editing), and a key another control already handled is left alone.
+  useEffect(() => {
+    if (leaving) return;
+    const onKey = (e) => { if (e.key === "Escape" && !e.defaultPrevented) requestClose(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [leaving, requestClose]);
 
   // Enforce the QA invariant on the way out, whatever the form state: a reviewer
   // carries no production attributes. (Also enforced in firestore.rules.)

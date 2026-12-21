@@ -1027,6 +1027,12 @@ export function RemoveUserModal({ user, tasks, team, onClose, onConfirm }) {
   const others = team.filter(u => u.id !== user.id && isActiveUser(u) && isAssignable(u));
   const [mode, setMode] = useState("unassign");
   const [target, setTarget] = useState(others[0]?.id || ""); // uid — the stable identity the server validates
+  // RM-02: the chosen person can stop being eligible while the dialog is open (made QA,
+  // unavailable, disabled or removed — the team list is live). The picker then shows an
+  // explicit "Choose a person" instead of silently displaying someone else while the
+  // old choice is still held, says why, and Remove waits for a real choice.
+  const targetOk = !!target && others.some(u => u.id === target);
+  const lost = target && !targetOk ? (team.find(u => u.id === target) || { name: "The person you chose" }) : null;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const inFlight = useRef(false);   // one request at a time, even for a fast double-click
@@ -1073,16 +1079,21 @@ export function RemoveUserModal({ user, tasks, team, onClose, onConfirm }) {
                 Reassign their active tasks to:
               </label>
               {mode==="reassign" && (
-                <select className="sb-select" style={{marginTop:6}} aria-label="Reassign their active tasks to" value={target} onChange={e=>setTarget(e.target.value)}>
+                <select className="sb-select" style={{marginTop:6}} aria-label="Reassign their active tasks to" value={targetOk ? target : ""}
+                  aria-describedby={lost ? "rm-target-lost" : undefined} onChange={e=>setTarget(e.target.value)}>
+                  {!targetOk && <option value="" disabled>Choose a person</option>}
                   {others.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
                 </select>
+              )}
+              {mode==="reassign" && lost && (
+                <p className="sb-fielderr" id="rm-target-lost">{lost.name} can't take this work any more. Choose someone else, or keep the tasks unassigned.</p>
               )}
             </div>
           </> : <p className="sb-sub">They don't own any active tasks.</p>}
 
           {error && <p className="sb-fielderr" role="alert">{error}</p>}
           <div className="sb-btnrow" style={{marginTop:8}}>
-            <BusyButton className="sb-btn danger" busy={busy} disabled={mode==="reassign" && !target}
+            <BusyButton className="sb-btn danger" busy={busy} disabled={mode==="reassign" && !targetOk}
               busyLabel="Removing…" actionLabel="Remove from team" onClick={go}>Remove from team</BusyButton>
             <button className="sb-btn ghost" onClick={onClose}>Cancel</button>
           </div>

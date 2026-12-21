@@ -18,8 +18,8 @@
 const { FieldValue } = require("./lib");
 
 /* Why `u` can't take over production work, or null. Mirrors isAssignable in
-   src/data.js (an approved production member — never QA, Admin+QA included — who
-   is available) plus the server's kill switch (`disabled`). */
+   src/data.js: an active (not `disabled`), approved production member — never QA,
+   Admin+QA included — who is available. */
 function reassignTargetIssue(u) {
   if (!u) return ["invalid-argument", "The person to reassign work to wasn't found."];
   if (u.disabled === true || !(u.status === "approved" || u.role === "admin"))
