@@ -415,11 +415,36 @@ async function alertAdmins({ monthlyThresholds = [], daily = false, period, used
    released. Legacy records without a stored period get the same checks. */
 const RECONCILE_GRACE_MS = 2 * 60 * 60 * 1000;
 const millisOf = (v) => (v && typeof v.toMillis === "function" ? v.toMillis() : (Number.isFinite(v) ? v : 0));
-async function reconcile(graceMs = RECONCILE_GRACE_MS, { hooks = {} } = {}) {
-  const stuck = await db.collection("emailDeliveries")
-    .where("status", "in", ["unknown", "pending"]).limit(50).get();
+/* Candidates are read in pages ordered by document id, resuming each run after the
+   last id the previous run examined (systemUsage/emailReconcileCursor) and wrapping
+   to the start when the end is reached. Records that are skipped (fresh, claimed,
+   never reserved) therefore can't occupy the first page forever and starve older
+   ones behind them: every candidate is examined within a bounded number of runs.
+   At most `maxPages` × `pageSize` candidates are examined per run. */
+const RECONCILE_CURSOR_DOC = "systemUsage/emailReconcileCursor";
+async function reconcile(graceMs = RECONCILE_GRACE_MS, { hooks = {}, pageSize = 50, maxPages = 10 } = {}) {
+  const { FieldPath } = require("firebase-admin/firestore");
+  const cursorRef = db.doc(RECONCILE_CURSOR_DOC);
+  const base = () => db.collection("emailDeliveries").where("status", "in", ["unknown", "pending"]).orderBy(FieldPath.documentId());
+  const saved = await cursorRef.get();
+  let after = saved.exists ? saved.data().lastId || null : null;
+  let wrapped = !after;                       // starting from the top: no wrap needed
+  const docs = [];
+  for (let page = 0; page < maxPages; page++) {
+    const snap = await (after ? base().startAfter(after) : base()).limit(pageSize).get();
+    docs.push(...snap.docs);
+    if (snap.size) after = snap.docs[snap.size - 1].id;
+    if (snap.size < pageSize) {               // reached the end
+      if (wrapped) { after = null; break; }
+      wrapped = true; after = null;           // wrap once to the start for this run
+    }
+  }
+  await cursorRef.set({ lastId: after, updatedAt: FieldValue.serverTimestamp() });
   let released = 0;
-  for (const doc of stuck.docs) {
+  const seenIds = new Set();
+  for (const doc of docs) {
+    if (seenIds.has(doc.id)) continue;        // a wrapped run can meet a record twice
+    seenIds.add(doc.id);
     const seen = doc.data();
     if (seen.settled || !seen.reserved) continue;                 // already accounted for
     if (hooks.beforeSettle) await hooks.beforeSettle(doc.id);
@@ -456,5 +481,5 @@ async function snapshot() {
 
 module.exports = {
   MONTHLY_LIMIT, DAILY_LIMIT, RESEND_PLAN_DAILY_LIMIT, priorityOf, periods,
-  reserve, settleReservation, alertAdmins, reconcile, snapshot, RECONCILE_GRACE_MS,
+  reserve, settleReservation, alertAdmins, reconcile, snapshot, RECONCILE_GRACE_MS, RECONCILE_CURSOR_DOC,
 };

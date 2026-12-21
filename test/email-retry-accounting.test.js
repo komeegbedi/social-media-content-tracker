@@ -312,3 +312,37 @@ test("legacy records without a stored period get the same live-attempt protectio
   const d = await get("r5");
   assert.equal(d.settled, true); assert.equal(d.reserved, false); assert.equal(d.status, "failed");
 });
+
+/* ------------------------------------------------ reconcile can't be starved */
+// Fresh records (still within grace) sort before an old stuck one and fill the first
+// page of candidates. The stuck record must still be reached, in this run (several
+// pages) or — with one page per run — in a following run (the cursor moves on).
+async function freshPending(count) {
+  const writes = [];
+  for (let i = 0; i < count; i++) {
+    const id = `a${String(i).padStart(2, "0")}`;
+    writes.push(del(id).set({ status: "pending", attemptCount: 1, reserved: true, settled: false,
+      usagePeriod: D1.month, usageDay: D1.day, reservedAt: Timestamp.now(), lastAttemptAt: Date.now(), leaseUntil: 0 }));
+  }
+  await Promise.all(writes);
+}
+
+test("reconcile reaches an old stuck record behind more than one page of fresh ones", async () => {
+  await freshPending(60);
+  await reservedThenClaimed("zz-stuck", D1);
+  await del("zz-stuck").update({ status: "pending", reservedAt: stale(), lastAttemptAt: Date.now() - 3 * 60 * 60 * 1000, leaseUntil: 0 });
+  assert.equal(await quota.reconcile(), 1);
+  const d = await get("zz-stuck");
+  assert.equal(d.status, "failed"); assert.equal(d.errorCode, "reconciled");
+  assert.equal((await get("a00")).settled, false, "fresh records are left alone");
+});
+
+test("with one page per run, the next run continues after the last record examined", async () => {
+  await freshPending(60);
+  await reservedThenClaimed("zz-stuck", D1);
+  await del("zz-stuck").update({ status: "pending", reservedAt: stale(), lastAttemptAt: Date.now() - 3 * 60 * 60 * 1000, leaseUntil: 0 });
+  assert.equal(await quota.reconcile(undefined, { maxPages: 1 }), 0);   // a00…a49: all fresh
+  assert.equal(await quota.reconcile(undefined, { maxPages: 1 }), 1);   // a50…a59, zz-stuck
+  assert.equal((await get("zz-stuck")).errorCode, "reconciled");
+  assert.equal(await quota.reconcile(undefined, { maxPages: 1 }), 0);   // wraps to the start; nothing else is due
+});

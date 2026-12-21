@@ -1137,6 +1137,18 @@ export function useImageUrl(imageRef, visible = true) {
     retainImage(path);
     return () => releaseImage(path);
   }, [path]);
+  // A new session (sign-out, account or access change) revokes every object URL.
+  // An image that had already LOADED (or failed) drops its URL at once and is asked
+  // for again under the new session's permissions (an error if they no longer allow
+  // it). One still downloading is re-requested by its cancellation (below), in order.
+  const settledRef = useRef(false);
+  settledRef.current = !!(state.url || state.error);
+  useEffect(() => onAcademyClear(() => {
+    if (!settledRef.current) return;
+    settledRef.current = false;
+    setState((s) => ({ path: s.path, url: null, error: false }));
+    setAttempt((n) => n + 1);
+  }), []);
   useEffect(() => {
     if (!path) { setState({ path, url: null, error: false }); return; }
     const cached = cachedImageUrl(path);

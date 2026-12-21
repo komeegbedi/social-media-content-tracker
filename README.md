@@ -128,7 +128,8 @@ A deliberately small, flat codebase. Most "components" are functions inside `App
 │   ├── getEmailUsage.js       # Admin-only callable: read the sanitized last-observed usage
 │   ├── onTaskWrite.js         # Assignment/status notifications; reminder materialization
 │   ├── onCommentCreate.js     # @mention notifications
-│   ├── onUserWrite.js         # New registration → admins; approval → user
+│   ├── onUserWrite.js         # New registration or review request → admins; approval → user
+│   ├── registration.js        # Reject / block, request review again, return to queue (callables)
 │   ├── onFcmTokenWrite.js     # Privacy-safe push-device rollup on the user doc
 │   ├── dispatchReminders.js   # Hourly reminder dispatcher + leadership digest
 │   ├── retryDeliveries.js     # Retry sweep for unsettled email deliveries
@@ -194,6 +195,7 @@ Configuration lives in **three tiers**. Keep them separate, and never place a se
 | `IFC_REPLY_TO` | Monitored inbox for email Reply-To | *(unset)* |
 | `RESEND_MONTHLY_EMAIL_LIMIT` | App-owned monthly email cap (UTC calendar month) | `2800` |
 | `RESEND_DAILY_SAFETY_LIMIT` | App-owned daily runaway guard (clamped to the plan's 100/day) | `90` |
+| `REGISTRATION_REAPPLY_COOLDOWN_DAYS` | Days a rejected applicant waits before asking for another review (0–365). If you change it, also change `REAPPLY_COOLDOWN_DAYS` in `src/registration.js`, which the screens quote | `7` |
 
 **3 — Google Cloud secret** (never in any `.env` or frontend code).
 
@@ -285,6 +287,18 @@ Normal review authorization is a single predicate — `canMakeReviewDecision(use
 **Administrative override.** When an Admin must correct or recover the workflow — including forcing a status that is normally a QA decision — they use a deliberate **Administrative override** control (visually separated from the QA panel, never the Approve/Request-changes buttons). It requires selecting a destination status and a non-empty reason, shows a confirmation with the current status, destination, and reason, and runs through the `adminOverrideStatus` **Cloud Function** (server-controlled). The server records an explicit **`admin_override`** activity + immutable `auditEvents` record with the authenticated Admin's uid + name, the previous and resulting statuses, the reason, and a **server** timestamp — so the history clearly says *administratively overridden*, never *QA-approved*. Client-supplied identity, timestamps, and audit fields are never trusted.
 
 **QA is a distinct department, not another production role.** Reviewers land on a review-focused **Reviews** screen and approve or request changes only while an item is in review. They can **observe** all of production — search any task, read task detail, and view Team capacity — but can never **operate** it: QA carries no production skills or availability, is never staffed as owner/crew, never appears in auto-assignment or recommendations, and never counts toward production capacity. This holds even for an admin who is also QA (admin governs what you manage; QA governs the department you belong to). The exclusions run through central predicates (`isProductionMember` / `isAssignable`) and the user-doc invariant is enforced in Firestore rules.
+
+### Account lifecycle
+
+A profile is `pending`, `approved`, `rejected` or `removed`.
+
+- **Sign-up** creates a pending profile; the person sees a waiting screen and admins are notified.
+- **Review & approve** (Admin → People) gives access.
+- **Reject application** is the normal "no". The person can still sign in, sees a screen saying their application wasn't approved (with an optional message from the team), and can **Request review again** after a cooldown (7 days by default). Admins can add a private note that the applicant never sees, and can **Return to review queue** at any time.
+- **Reject and block** is the permanent option, behind an explicit confirmation: the account is removed and its sign-in disabled through the normal removal process, and it can't apply again.
+- **Remove** (for approved members) is unchanged.
+
+Decisions are made by Cloud Functions (`functions/registration.js`, `removeUser`) in transactions that refuse a stale decision, for example rejecting someone another admin has just approved. Each writes an audit event. A request for another review notifies admins once.
 
 ### Production workflow authorization (the assigned team)
 
@@ -390,7 +404,7 @@ A single-page React app talks **directly to Firestore** for all reads and writes
 
 ### Authentication & gating
 
-`App()` renders a gating ladder: **loading → signed-out → no profile → pending approval → the app**. A user's profile lives in `users/{uid}`; new sign-ups start as `pending` until an admin approves them. Sessions persist across reloads and restarts (Firebase's default local persistence) until the user signs out.
+`App()` renders a gating ladder: **loading → signed-out → no profile → pending approval / application not approved / no access → the app** (`accessScreenFor` in `src/registration.js`). A user's profile lives in `users/{uid}`; new sign-ups start as `pending` until an admin approves them (see [Account lifecycle](#account-lifecycle)). Sessions persist across reloads and restarts (Firebase's default local persistence) until the user signs out.
 
 ### Routing (URL-driven)
 
@@ -420,7 +434,7 @@ Three hooks in `App.jsx` power live data: `useAuthUser()`, `useProfile(uid)`, an
 
 To keep the app proactive when no one has it open, Cloud Functions react to Firestore and dispatch notifications:
 
-- **Immediate** — `onTaskWrite` (assignment, status transitions), `onCommentCreate` (@mentions), `onUserWrite` (registration → admins, approval → user).
+- **Immediate** — `onTaskWrite` (assignment, status transitions), `onCommentCreate` (@mentions), `onUserWrite` (registration or review request → admins, approval → user).
 - **Scheduled** — an **hourly** dispatcher drains a materialized `reminderInstances` queue, claiming each instance with an atomic lease so overlapping runs can't double-send, and emits a daily **leadership follow-up digest**. A **weekly** Saturday check-in nudges the team about Sunday.
 - **Channels** — in-app is the system of record; push and email are **on by default** and each person can turn them off (a missing preference counts as on: `pushAllow` / `emailAllow` in `functions/lib.js`). Email is reserved for a few cases (by default: changes requested, account approved, account pending — `NOTIFY_POLICY` in `functions/lib.js` — plus the daily reminder digest) and is quota-guarded (atomic reservation, priority shedding, monthly/daily caps).
 - **Who receives what** — eligibility per type is in `functions/notificationPolicy.js` (`NOTIF_APPLIES`, `REQUIRED_APPLIES`), mirrored by `src/notificationPolicy.js`. It is re-checked when sending: retries skip people who are no longer eligible or turned the type off, and the reminder digest re-checks eligibility and preferences before it's emailed. Reminder recipients are resolved by uid; only legacy tasks without uid identity fall back to a unique owner name.

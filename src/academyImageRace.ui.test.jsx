@@ -178,3 +178,33 @@ describe("an image still on screen when the account changes", () => {
     await waitFor(() => expect(imgOf(container).dataset.img).toBe("loaded"));
   });
 });
+
+describe("an image already showing when the account changes", () => {
+  test("drops the revoked URL at once and is asked for again under the new session", async () => {
+    const { container } = render(<StoredImage imageRef={{ path: A }} eager />);
+    await waitFor(() => expect(callFor(A)).toBeTruthy());
+    await act(async () => { callFor(A).resolve(); });
+    await waitFor(() => expect(imgOf(container).dataset.img).toBe("loaded"));
+    const old = imgOf(container).getAttribute("src");
+    act(() => { clearAcademySession(); });                          // sign-out / account switch: every URL revoked
+    expect(revoked).toContain(old);
+    await waitFor(() => expect(callFor(A, 1)).toBeTruthy());         // re-checked under the new session
+    expect(imgOf(container).getAttribute("src")).not.toBe(old);     // never keeps showing the revoked URL
+    await act(async () => { callFor(A, 1).resolve(); });
+    await waitFor(() => expect(imgOf(container).dataset.img).toBe("loaded"));
+    expect(imgOf(container).getAttribute("src")).toBe(cachedImageUrl(A));
+    expect(imgOf(container).getAttribute("src")).not.toBe(old);
+  });
+
+  test("if the new session may no longer read it, it shows the unavailable state, not the old picture", async () => {
+    const { container } = render(<StoredImage imageRef={{ path: A }} eager />);
+    await waitFor(() => expect(callFor(A)).toBeTruthy());
+    await act(async () => { callFor(A).resolve(); });
+    await waitFor(() => expect(imgOf(container).dataset.img).toBe("loaded"));
+    const old = imgOf(container).getAttribute("src");
+    act(() => { clearAcademySession(); });
+    await waitFor(() => expect(callFor(A, 1)).toBeTruthy());
+    await act(async () => { callFor(A, 1).reject(Object.assign(new Error("denied"), { code: "storage/unauthorized" })); });
+    await waitFor(() => expect(imgOf(container)?.getAttribute("src") || "").not.toBe(old));
+  });
+});

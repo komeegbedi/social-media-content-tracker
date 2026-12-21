@@ -106,3 +106,50 @@ test("4.3: tasks trashed or Posted since the reminder are left out; nothing left
   assert.equal(calls, 0);
   assert.equal((await getDigest("u1")).note, "no-active-items");
 });
+
+/* ---- the recipient is re-checked against the task's CURRENT assignment at send time ---- */
+const people = {
+  u1: { uid: "u1", name: "Ada", status: "approved", email: "ada@example.com" },
+  u2: { uid: "u2", name: "Bo", status: "approved", email: "bo@example.com" },
+  l1: { uid: "l1", name: "Lee", status: "approved", lead: true, email: "lee@example.com" },
+};
+const task = (id, data) => db.collection("tasks").doc(id).set({ title: id, type: "Reel", status: "In Progress", ...data });
+const sentItems = () => { const got = []; return { got, send: async ({ items }) => { got.push(items.map((i) => i.taskId)); return { status: "sent" }; } }; };
+
+test("someone taken off the task after the reminder was queued isn't emailed about it", async () => {
+  await task("dg-1", { owner: "Bo", ownerUid: "u2", assigneeUids: ["u2"] });                // u1 was removed meanwhile
+  await task("dg-2", { owner: "Ada", ownerUid: "u1", assigneeUids: ["u1"] });               // still u1's
+  await enqueueDigestItem("u1", DAY, { taskId: "dg-1", title: "A", dueText: "due", roles: ["owner", "crew"] });
+  await enqueueDigestItem("u1", DAY, { taskId: "dg-2", title: "B", dueText: "due", roles: ["owner", "crew"] });
+  const s = sentItems();
+  await flushDigests({ byUid: people, send: s.send });
+  assert.deepEqual(s.got, [["dg-2"]]);
+});
+
+test("if nothing is still theirs, no email is sent and the digest is skipped", async () => {
+  await task("dg-3", { owner: "Bo", ownerUid: "u2", assigneeUids: ["u2"] });
+  await enqueueDigestItem("u1", DAY, { taskId: "dg-3", title: "C", dueText: "due", roles: ["owner"] });
+  const s = sentItems();
+  await flushDigests({ byUid: people, send: s.send });
+  assert.deepEqual(s.got, []);
+  const d = await getDigest("u1");
+  assert.equal(d.status, "skipped");
+  assert.equal(d.note, "no-active-items");
+});
+
+test("a crew reminder stays only while they're still crew; a lead reminder follows the lead flag", async () => {
+  await task("dg-4", { owner: "Bo", ownerUid: "u2", assigneeUids: ["u2", "u1"] });          // u1 is crew
+  await enqueueDigestItem("u1", DAY, { taskId: "dg-4", title: "D", dueText: "due", roles: ["crew"] });
+  await enqueueDigestItem("l1", DAY, { taskId: "dg-4", title: "D", dueText: "due", roles: ["lead"] });
+  const s = sentItems();
+  await flushDigests({ byUid: people, send: s.send });
+  assert.deepEqual(s.got.sort(), [["dg-4"], ["dg-4"]]);
+});
+
+test("an item queued before roles were recorded (across the release) keeps the previous behaviour", async () => {
+  await task("dg-5", { owner: "Bo", ownerUid: "u2", assigneeUids: ["u2"] });
+  await enqueueDigestItem("u1", DAY, { taskId: "dg-5", title: "E", dueText: "due" });        // legacy item: no roles
+  const s = sentItems();
+  await flushDigests({ byUid: people, send: s.send });
+  assert.deepEqual(s.got, [["dg-5"]]);
+});
