@@ -161,25 +161,94 @@ describe("RemoveUserModal when the chosen person can no longer take the work", (
     await waitFor(() => expect(onConfirm).toHaveBeenCalledWith({ mode: "reassign", target: "u7" }));
   });
 
-  test("a server refusal keeps its reason; once the list catches up the choice is cleared, and the retry sends the new person", async () => {
-    const onConfirm = vi.fn()
-      .mockRejectedValueOnce(fnError("functions/failed-precondition", "QA reviewers can't take production work. Choose a production team member."))
-      .mockResolvedValueOnce(undefined);
-    const { rerender } = render(<RemoveUserModal user={leaving} tasks={tasks} team={live()} onClose={() => {}} onConfirm={onConfirm} />);
+  // The server's structured refusal of the chosen person (functions/taskDetach.js
+  // reassignTargetIssue): the stable `details.reason`, never the message, is what the
+  // dialog acts on.
+  const QA_MSG = "QA reviewers can't take production work. Choose a production team member.";
+  const targetRefused = (why = "qa", message = QA_MSG) =>
+    Object.assign(fnError("functions/failed-precondition", message), { details: { reason: "reassign_target_ineligible", why } });
+  const refuseThenRemove = async (rejection, { team: t = live() } = {}) => {
+    const onConfirm = vi.fn().mockRejectedValueOnce(rejection).mockResolvedValue(undefined);
+    const view = render(<RemoveUserModal user={leaving} tasks={tasks} team={t} onClose={() => {}} onConfirm={onConfirm} />);
     fireEvent.click(screen.getByRole("radio", { name: /Reassign their active tasks/ }));
+    expect(shown(picker())).toBe("Ben");
     fireEvent.click(removeButton());
-    expect((await screen.findByRole("alert")).textContent).toBe("QA reviewers can't take production work. Choose a production team member.");
+    await screen.findByRole("alert");
+    await waitFor(() => expect(removeButton()).toHaveTextContent("Remove from team"));
+    return { onConfirm, ...view };
+  };
+
+  test("a server refusal of the chosen person clears the choice AT ONCE, before the team list catches up: the reason stays, Remove waits for a new choice", async () => {
+    const { onConfirm } = await refuseThenRemove(targetRefused());
     expect(onConfirm).toHaveBeenLastCalledWith({ mode: "reassign", target: "u2" });
-    await waitFor(() => expect(removeButton()).not.toBeDisabled());
-    expect(shown(picker())).toBe("Ben");                                     // what is shown is what is held
-    rerender(<RemoveUserModal user={leaving} tasks={tasks} team={live({ qa: true })} onClose={() => {}} onConfirm={onConfirm} />);
-    expect(screen.getByRole("alert").textContent).toMatch(/QA reviewers can't take production work/);
+    expect(screen.getByRole("alert").textContent).toBe(QA_MSG);               // the reason, as the server wrote it
+    expect(picker().value).toBe("");
     expect(shown(picker())).toBe("Choose a person");
     expect(removeButton()).toBeDisabled();
+    fireEvent.click(removeButton());
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    // the refused person can't be picked again from the stale list
+    expect([...picker().options].map((o) => o.textContent)).not.toContain("Ben");
     fireEvent.change(picker(), { target: { value: "u7" } });
+    expect(shown(picker())).toBe("Cara");
+    expect(removeButton()).not.toBeDisabled();
     fireEvent.click(removeButton());
     await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(2));
     expect(onConfirm).toHaveBeenLastCalledWith({ mode: "reassign", target: "u7" });
+  });
+
+  test("the team list never catching up (no listener update at all): the refused person stays out of the picker", async () => {
+    const { rerender } = await refuseThenRemove(targetRefused("unavailable", "That person is marked unavailable. Choose someone available, or keep the tasks unassigned."));
+    // unrelated snapshots arrive (a new team array, Ben's record unchanged)
+    rerender(<RemoveUserModal user={leaving} tasks={tasks} team={[...live(), { id: "u8", name: "Dan", status: "approved" }]} onClose={() => {}} onConfirm={() => {}} />);
+    rerender(<RemoveUserModal user={leaving} tasks={tasks} team={live({ name: "Ben" })} onClose={() => {}} onConfirm={() => {}} />);
+    expect(shown(picker())).toBe("Choose a person");
+    expect([...picker().options].map((o) => o.textContent)).not.toContain("Ben");
+    expect(removeButton()).toBeDisabled();
+    expect(screen.getByRole("alert").textContent).toMatch(/marked unavailable/);
+  });
+
+  test("the team list catching up later (delayed listener update): still cleared, nothing re-selected", async () => {
+    const { rerender } = await refuseThenRemove(targetRefused());
+    rerender(<RemoveUserModal user={leaving} tasks={tasks} team={live({ qa: true })} onClose={() => {}} onConfirm={() => {}} />);
+    expect(picker().value).toBe("");
+    expect(shown(picker())).toBe("Choose a person");
+    expect(removeButton()).toBeDisabled();
+    expect(screen.getByRole("alert").textContent).toBe(QA_MSG);
+  });
+
+  test("a connection failure keeps the chosen person (nothing was refused), and the retry sends them again", async () => {
+    const { onConfirm } = await refuseThenRemove(fnError("functions/unavailable", "Failed to fetch"));
+    expect(shown(picker())).toBe("Ben");
+    expect(picker().value).toBe("u2");
+    expect(removeButton()).not.toBeDisabled();
+    fireEvent.click(removeButton());
+    await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(2));
+    expect(onConfirm).toHaveBeenLastCalledWith({ mode: "reassign", target: "u2" });
+  });
+
+  test("an unrelated server refusal shows its own reason and keeps the chosen person", async () => {
+    await refuseThenRemove(fnError("functions/failed-precondition", "This account changed while you were deciding. Refresh and try again."));
+    expect(screen.getByRole("alert").textContent).toBe("This account changed while you were deciding. Refresh and try again.");
+    expect(shown(picker())).toBe("Ben");
+    expect(removeButton()).not.toBeDisabled();
+  });
+
+  test("a refusal from a server without the structured reason (older Functions) falls back to the live list: the message shows, and the choice clears once the list catches up", async () => {
+    const { rerender } = await refuseThenRemove(fnError("functions/failed-precondition", QA_MSG));
+    expect(screen.getByRole("alert").textContent).toBe(QA_MSG);
+    expect(shown(picker())).toBe("Ben");                                     // no text matching: what is shown is what is held
+    rerender(<RemoveUserModal user={leaving} tasks={tasks} team={live({ qa: true })} onClose={() => {}} onConfirm={() => {}} />);
+    expect(shown(picker())).toBe("Choose a person");
+    expect(removeButton()).toBeDisabled();
+  });
+
+  test("after a refusal, keeping the tasks unassigned is still possible", async () => {
+    const { onConfirm } = await refuseThenRemove(targetRefused());
+    fireEvent.click(screen.getByRole("radio", { name: /Keep the tasks unassigned/ }));
+    expect(removeButton()).not.toBeDisabled();
+    fireEvent.click(removeButton());
+    await waitFor(() => expect(onConfirm).toHaveBeenLastCalledWith({ mode: "unassign", target: undefined }));
   });
 
   test("keeping the tasks unassigned is still possible after the chosen person drops out", async () => {

@@ -107,6 +107,27 @@ test("self-removal is denied", async () => {
     (e) => e.code === "failed-precondition");
 });
 
+test("a refused reassignment target is reported with a stable structured reason; the message is unchanged and nothing is removed", async () => {
+  await user("q1").set({ role: "member", status: "approved", name: "Quinn QA", qa: true });
+  await user("off1").set({ role: "member", status: "approved", name: "Una Unavailable", available: false });
+  for (const [to, why, msg] of [
+    ["q1", "qa", /^QA reviewers can't take production work\. Choose a production team member\.$/],
+    ["off1", "unavailable", /^That person is marked unavailable\./],
+    ["ghost", "not_found", /^The person to reassign work to wasn't found\.$/],
+    ["t1", "self", /^You can't reassign work to the person being removed\.$/],
+  ]) {
+    await assert.rejects(
+      removeUserCore({ database: db, callerUid: "admin1", targetUid: "t1", expectedStatus: "approved", policy: { mode: "reassign", reassignToUid: to }, deps: { disableAuthUser: authOf().fn } }),
+      (e) => { assert.match(e.message, msg); assert.deepEqual(e.details, { reason: "reassign_target_ineligible", why }, to); return true; });
+  }
+  assert.equal((await get("users/t1")).status, "approved", "a refusal removes nothing");
+  assert.equal(await get("adminOps/remove_t1"), null);
+  // a refusal that isn't about the target carries no such reason
+  await assert.rejects(
+    removeUserCore({ database: db, callerUid: "admin1", targetUid: "t1", expectedStatus: "pending", policy: { mode: "unassign" }, deps: { disableAuthUser: authOf().fn } }),
+    (e) => e.code === "failed-precondition" && e.details === undefined);
+});
+
 test("the token trigger cannot resurrect a removed profile", async () => {
   await removeUserCore({ database: db, callerUid: "admin1", targetUid: "t1", deps: { disableAuthUser: authOf().fn } });
   // A late token write fires the sync — it must NOT re-create/modify the tombstone.

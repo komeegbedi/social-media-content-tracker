@@ -2,7 +2,7 @@
    Run with: node --test functions/taskDetach.test.js */
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { validatePolicy, detachPatch } = require("./taskDetach");
+const { validatePolicy, detachPatch, reassignTargetIssue, REASSIGN_TARGET_REFUSED } = require("./taskDetach");
 
 const byUid = {
   keep: { uid: "keep", name: "Keep User", status: "approved" },
@@ -24,6 +24,23 @@ test("validatePolicy: rejects a bad mode, a missing target, self-target, or an i
   assert.equal(validatePolicy({ mode: "reassign", reassignToUid: "ghost" }, byUid, "gone").error[0], "invalid-argument");
   assert.equal(validatePolicy({ mode: "reassign", reassignToUid: "gone" }, byUid, "gone").error[0], "failed-precondition");
   assert.equal(validatePolicy({ mode: "reassign", reassignToUid: "off" }, byUid, "gone").error[0], "failed-precondition");
+});
+
+test("reassignTargetIssue: every refusal carries the stable structured reason the removal dialog acts on", () => {
+  const cases = [
+    [null, "not_found"],
+    [{ status: "approved", disabled: true }, "inactive"],
+    [{ status: "pending" }, "inactive"],
+    [{ status: "approved", qa: true }, "qa"],
+    [{ role: "admin", status: "approved", qa: true }, "qa"],
+    [{ status: "approved", available: false }, "unavailable"],
+  ];
+  for (const [u, why] of cases) assert.deepEqual(reassignTargetIssue(u)[2], { reason: REASSIGN_TARGET_REFUSED, why });
+  assert.equal(REASSIGN_TARGET_REFUSED, "reassign_target_ineligible");
+  assert.equal(reassignTargetIssue({ status: "approved" }), null);
+  assert.deepEqual(validatePolicy({ mode: "reassign", reassignToUid: "gone" }, byUid, "gone").error[2], { reason: REASSIGN_TARGET_REFUSED, why: "self" });
+  assert.equal(validatePolicy({ mode: "bogus" }, byUid, "gone").error[2], undefined, "not a target refusal");
+  assert.equal(validatePolicy({ mode: "reassign" }, byUid, "gone").error[2], undefined, "no target chosen: not a target refusal");
 });
 
 test("detachPatch: owner reassigned or set Pending; crew removed; uninvolved → null", () => {

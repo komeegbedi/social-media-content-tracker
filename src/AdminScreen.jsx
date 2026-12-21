@@ -1014,6 +1014,10 @@ function removalErrorText(e) {
   if (typeof navigator !== "undefined" && navigator.onLine === false) return "You're offline. Reconnect, then try again.";
   return "Couldn't finish removing this person. Try again — it continues from where it stopped.";
 }
+// The server refused the chosen reassignment person (structured reason from
+// reassignTargetIssue in functions/taskDetach.js). Never inferred from the message: a
+// server without the reason falls back to the live team list (RM-02).
+const isTargetRefusal = (e) => !!e && e.details && e.details.reason === "reassign_target_ineligible";
 
 /* A deliberate removal flow. Removal is NOT operationally reversible (no one-click
    restore): it disables the account, clears notifications/tokens, and reassigns or
@@ -1023,8 +1027,12 @@ export function RemoveUserModal({ user, tasks, team, onClose, onConfirm }) {
   // Owned by uid (rename-safe); the legacy owner-name match only for tasks without uid identity.
   const owned = tasks.filter(t => t.status !== "Posted" && !t.deletedAt
     && (t.ownerUid ? t.ownerUid === user.id : (!Array.isArray(t.assigneeUids) && t.owner === user.name)));
+  // People the server refused as the reassignment target in this dialog. They stay out of
+  // the picker even while the live team list still shows them as eligible (it can lag
+  // behind, or never deliver the change), so a refused person is never silently chosen again.
+  const [refused, setRefused] = useState(() => new Set());
   // Only people who can take production work (the server enforces the same rule).
-  const others = team.filter(u => u.id !== user.id && isActiveUser(u) && isAssignable(u));
+  const others = team.filter(u => u.id !== user.id && isActiveUser(u) && isAssignable(u) && !refused.has(u.id));
   const [mode, setMode] = useState("unassign");
   const [target, setTarget] = useState(others[0]?.id || ""); // uid — the stable identity the server validates
   // RM-02: the chosen person can stop being eligible while the dialog is open (made QA,
@@ -1033,6 +1041,7 @@ export function RemoveUserModal({ user, tasks, team, onClose, onConfirm }) {
   // old choice is still held, says why, and Remove waits for a real choice.
   const targetOk = !!target && others.some(u => u.id === target);
   const lost = target && !targetOk ? (team.find(u => u.id === target) || { name: "The person you chose" }) : null;
+  // (after a server refusal the choice is already cleared, and the alert gives the reason)
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const inFlight = useRef(false);   // one request at a time, even for a fast double-click
@@ -1045,8 +1054,19 @@ export function RemoveUserModal({ user, tasks, team, onClose, onConfirm }) {
     if (inFlight.current) return;
     inFlight.current = true;
     setBusy(true); setError("");
-    try { await onConfirm({ mode, target: mode === "reassign" ? target : undefined }); }
-    catch (e) { if (mounted.current) { setError(removalErrorText(e)); setBusy(false); } }
+    const sentTarget = mode === "reassign" ? target : undefined;
+    try { await onConfirm({ mode, target: sentTarget }); }
+    catch (e) {
+      if (mounted.current) {
+        setError(removalErrorText(e)); setBusy(false);
+        // refused as the target: invalidate the choice at once ("Choose a person"); any
+        // other failure (connection, an unrelated refusal) keeps it for the retry
+        if (sentTarget && isTargetRefusal(e)) {
+          setRefused(prev => new Set(prev).add(sentTarget));
+          setTarget(t => (t === sentTarget ? "" : t));
+        }
+      }
+    }
     finally { inFlight.current = false; }
   };
 

@@ -87,7 +87,7 @@ async function removeUserCore({ database, callerUid, targetUid, policy, expected
     if (s.exists) byUid[pol.reassignToUid] = s.data();
   }
   const pv = validatePolicy(pol, byUid, targetUid);
-  if (pv.error) throw new HttpsError(pv.error[0], pv.error[1]);
+  if (pv.error) throw new HttpsError(pv.error[0], pv.error[1], pv.error[2]);      // details: the structured reason, when there is one
 
   // The op is created and the profile tombstoned in ONE transaction that re-reads
   // the target, so the account can't change state (approved, removed, made the
