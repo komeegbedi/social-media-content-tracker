@@ -100,17 +100,19 @@ export function removalOutcomeText(data, done = "Removed from team") {
 
 /* Sign-in failures in words (Login). `isNetwork` is the caller's connectivity check.
    REG-13: an account whose sign-in has been turned off (a blocked applicant or a
-   removed member — Firebase answers "user-disabled") gets its own message instead of
-   "Something went wrong". It never says WHY (blocked, removed, rejected) and never
-   names the account, so it gives nothing away beyond "this account can't sign in";
-   the rules and callables keep refusing such an account whatever the client shows. */
+   removed member — Firebase answers "user-disabled") is told, in words, that it
+   can't sign in and whom to contact, instead of "Something went wrong". Auth can
+   answer "user-disabled" even when the password was wrong, so this is the SAME
+   message as a wrong password or an unknown email: typing someone's address never
+   reveals whether that account exists or has been blocked. It never says why
+   (blocked, removed, rejected); the rules and callables keep refusing such an
+   account whatever the client shows. */
+export const SIGN_IN_REFUSED_TEXT = "Email or password isn't right, or this account can't sign in. Check your details and try again, or contact your creative team lead.";
 export function signInErrorText(e, isNetwork = false) {
   const c = (e && e.code) || "";
   if (isNetwork) return "Unable to connect right now. Please check your internet connection and try again.";
-  if (c.includes("invalid-credential") || c.includes("wrong-password") || c.includes("user-not-found"))
-    return "Email or password isn't right.";
-  if (c.includes("user-disabled"))
-    return "We couldn't sign you in with this account. If you think this is a mistake, contact your creative team lead.";
+  if (c.includes("invalid-credential") || c.includes("invalid-login-credentials") || c.includes("wrong-password") || c.includes("user-not-found") || c.includes("user-disabled"))
+    return SIGN_IN_REFUSED_TEXT;
   if (c.includes("email-already-in-use")) return "That email already has an account. Try signing in.";
   if (c.includes("weak-password")) return "Password should be at least 6 characters.";
   if (c.includes("invalid-email")) return "That doesn't look like a valid email.";
