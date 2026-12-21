@@ -49,11 +49,12 @@ import { moveId, outlineRows, moveLessonInOutline, moveLessonToModule, insertLes
   lessonDestinations, ungroupedLabel } from "./academyOrder.js";
 import {
   useCategoryRecords, useCategoryIndex, useCategoryArt, useCourses, useCourseDrafts, createCategoryDraft, newCategoryId,
-  updateCategory, setCategoryHidden, reorderCategories, setCategoryCourseOrder, createDefaultCategories, deleteImage,
+  updateCategory, saveCategoryText, setCategoryHidden, reorderCategories, setCategoryCourseOrder, createDefaultCategories, deleteImage,
   newCourseId, newLessonId, publishCourseDraft, discardNeverPublishedDraft, deleteCourseHard, setCourseStatus,
   usePendingCleanup, pathsUsingCourse, coursesRecommending, fetchVideoMetadata, loadCourseWorkspace,
   useGuides, useGuideDrafts, setCategoryGuideOrder, loadGuideWorkspace, publishGuideDraft,
 } from "./academyData.js";
+import { CATEGORY_TEXT_FIELDS, CATEGORY_FIELD_LABELS, storedCategoryText, categoryTextOf, changedCategoryFields, baselineAfterSave, reconcileCategoryForm, resolveCategoryConflict } from "./academyCategoryEdit.js";
 import { categoryReadState } from "./academyBootstrap.js";
 import { StarterCategoriesSetup, CategoryReadError } from "./academyCategorySetup.jsx";
 import { categoryCourseGroups, readinessOf, runCategoryPublish, outcomeSummary } from "./academyBulkPublish.js";
@@ -389,12 +390,25 @@ export function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
   const creating = useRef(null);
   const fRef = useRef(f); fRef.current = f;
   const idRef = useRef(routeId === "new" ? null : routeId);         // the id as soon as it exists (the leave guard reads it synchronously)
+  // AC-02: the record's text the form was last reconciled with. A save writes only the
+  // fields changed against it, and a field someone else changed meanwhile is a conflict.
+  const baseRef = useRef(null);
   const online = useOnline();
   useEffect(() => {
     if (f) return;
     if (routeId === "new") setF({ name: "", description: "", short: "" });
-    else if (rec) setF({ name: rec.name || "", description: rec.description || "", short: rec.short || "" });
+    else if (rec) { baseRef.current = categoryTextOf(rec); setF(categoryTextOf(rec)); }
   }, [rec, routeId, f]);
+  // Another admin's newer text: fields this admin hasn't touched follow it; fields being
+  // edited keep this admin's text (a save then reports the conflict instead of hiding it).
+  useEffect(() => {
+    if (!rec || !baseRef.current || !fRef.current) return;
+    const r = reconcileCategoryForm(baseRef.current, fRef.current, rec);
+    if (!r) return;
+    const adopted = Object.keys(r.base).filter((k) => r.base[k] !== baseRef.current[k]);
+    baseRef.current = r.base;
+    setF((x) => ({ ...x, ...Object.fromEntries(adopted.map((k) => [k, r.form[k]])) }));
+  }, [rec]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Create the record (private, hidden) once — on a name, a cover, or "Add course".
   // Reads the id from the ref (not this render's state): a save timer scheduled before the
@@ -404,22 +418,54 @@ export function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
     if (creating.current) return creating.current;
     const name = (fRef.current?.name || "").trim();
     const newId = newCategoryId(name || "category");
-    creating.current = createCategoryDraft(me, newId, { name: name || "Untitled category", description: fRef.current?.description || "", short: fRef.current?.short || "", order: tax.categories.length })
-      .then(() => { idRef.current = newId; onCreated?.(newId); setId(newId); R.replace(learnManagePath({ view: "category", id: newId })); return newId; })
+    const created = { name: name || "Untitled category", description: fRef.current?.description || "", short: fRef.current?.short || "" };
+    creating.current = createCategoryDraft(me, newId, { ...created, order: tax.categories.length })
+      .then(() => {
+        // the new record holds exactly this text: later saves are planned against it
+        baseRef.current = Object.fromEntries(CATEGORY_TEXT_FIELDS.map((k) => [k, storedCategoryText(k, created[k])]));
+        idRef.current = newId; onCreated?.(newId); setId(newId); R.replace(learnManagePath({ view: "category", id: newId })); return newId;
+      })
       .finally(() => { creating.current = null; });
     return creating.current;
   }, [me, tax.categories.length, R]);
 
-  const persist = useCallback(async () => {
+  const persistOnce = useCallback(async () => {
     const cur = fRef.current; if (!cur) return;
     if (!idRef.current && !cur.name.trim()) { setSave({ state: "idle" }); return; }       // nothing to keep yet
     setSave({ state: "saving" });
     try {
       const cid = await ensure();
-      await updateCategory(me, cid, { name: cur.name.trim() || "Untitled category", description: cur.description, short: cur.short.trim() });
-      setSave({ state: "saved" });
-    } catch (e) { setSave({ state: "error", message: saveErrorText(e?.message) }); }   // in words, never a raw server error
+      const sent = { ...fRef.current };
+      const res = await saveCategoryText(me, cid, { base: baseRef.current, values: sent });
+      if (res.ok) {
+        baseRef.current = baselineAfterSave(baseRef.current, sent);
+        setSave(timer.current ? { state: "pending" } : { state: "saved" });              // typed meanwhile: its own timer saves it
+      } else if (res.reason === "conflict") {
+        setSave({ state: "conflict", conflicts: res.conflicts });                        // nothing written; the text stays
+      } else {
+        setSave({ state: "error", message: "this category no longer exists. It may have been deleted" });
+      }
+    } catch (e) {
+      // in words, never a raw server error; a save that failed for lack of a connection retries on reconnect
+      setSave({ state: "error", message: saveErrorText(e?.message), retryOnline: e?.code === "unavailable" });
+    }
   }, [ensure, me]);
+  // One save at a time: a second save planned while the first is still running would see
+  // the first one's write as "someone else's" change.
+  const saving = useRef(Promise.resolve());
+  const persist = useCallback(() => {
+    const run = saving.current.then(() => persistOnce());
+    saving.current = run.catch(() => {});
+    return run;
+  }, [persistOnce]);
+  // Use theirs / Keep mine and save, after a conflict (academyCategoryEdit.js).
+  const resolveConflict = (choice) => {
+    if (save.state !== "conflict") return;
+    const r = resolveCategoryConflict(baseRef.current, fRef.current, save.conflicts, choice);
+    baseRef.current = r.base; fRef.current = r.form; setF(r.form);
+    if (changedCategoryFields(r.base, r.form).length) persist(); else setSave({ state: "saved" });
+  };
+  useEffect(() => { if (online && save.state === "error" && save.retryOnline) persist(); }, [online]); // eslint-disable-line react-hooks/exhaustive-deps
   // The timer runs the LATEST persist (never one captured before the category existed).
   const set = (patch) => { setF((x) => ({ ...x, ...patch })); setSave({ state: "pending" }); clearTimeout(timer.current); timer.current = setTimeout(() => { timer.current = 0; persistRef.current(); }, 700); };
   const persistRef = useRef(persist); persistRef.current = persist;
@@ -428,7 +474,7 @@ export function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
   const flushNow = useCallback(() => { clearTimeout(timer.current); timer.current = 0; return persist(); }, [persist]);
   // closing the tab / leaving the page entirely with unsaved category edits: the browser warns
   useEffect(() => {
-    const h = (e) => { if (["pending", "saving", "error"].includes(save.state)) { e.preventDefault(); e.returnValue = ""; } };
+    const h = (e) => { if (["pending", "saving", "error", "conflict"].includes(save.state)) { e.preventDefault(); e.returnValue = ""; } };
     window.addEventListener("beforeunload", h);
     return () => window.removeEventListener("beforeunload", h);
   }, [save.state]);
@@ -489,7 +535,7 @@ export function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
         <div className="ac-wstitle">
           {admin && <h1 className="ac-h1 ac-wsh1">{label}</h1>}
           <span className={"ac-pill " + (hidden ? "warn" : "ok")}>{hidden ? (id ? "Hidden from learners" : "New. Hidden from learners until you show it") : "Visible to learners"}</span>
-          {admin && <span className="ac-wssave"><CatSaveStatus save={save} onRetry={persist} live={!hidden} /></span>}
+          {admin && <span className="ac-wssave"><CatSaveStatus save={save} onRetry={persist} onResolve={resolveConflict} live={!hidden} /></span>}
         </div>
         <div className="ac-actions ac-wsbaractions">
           {(() => {
@@ -611,8 +657,21 @@ export function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
     </div>
   );
 }
-function CatSaveStatus({ save, onRetry, live }) {
+function CatSaveStatus({ save, onRetry, onResolve, live }) {
   const online = useOnline();
+  if (save.state === "conflict") {
+    const cs = save.conflicts || [];
+    const what = cs.map((c) => CATEGORY_FIELD_LABELS[c.key] || c.key);
+    const list = what.length > 1 ? `${what.slice(0, -1).join(", ")} and ${what[what.length - 1]}` : what[0];
+    return (
+      <span className="ac-savestate err" role="alert"><ExclamationTriangleIcon className="hi hi-xs" aria-hidden="true" />
+        Someone else changed the {list} while you were editing, so nothing was saved. Your text is still here.
+        {cs.map((c) => <span key={c.key} className="ac-cardsub"> Their {CATEGORY_FIELD_LABELS[c.key] || c.key}: “{String(c.theirs || "").slice(0, 80) || "(empty)"}”.</span>)}
+        {" "}<button type="button" className="ac-link" onClick={() => onResolve("theirs")}>Use theirs</button>
+        {" · "}<button type="button" className="ac-link" onClick={() => onResolve("mine")}>Keep mine and save</button>
+      </span>
+    );
+  }
   if (save.state === "pending") return <span className="ac-savestate muted">Unsaved changes…</span>;
   if ((save.state === "saving" || save.state === "pending") && !online) return <span className="ac-savestate warn" role="status"><ExclamationTriangleIcon className="hi hi-xs" aria-hidden="true" />You're offline, so this isn't saved yet. Keep this tab open until you reconnect.</span>;
   if (save.state === "saving") return <span className="ac-savestate muted" role="status"><ArrowPathIcon className="hi hi-xs ac-spin" aria-hidden="true" />Saving…</span>;

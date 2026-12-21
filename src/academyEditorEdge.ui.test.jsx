@@ -11,10 +11,11 @@ import { render, screen, fireEvent, waitFor, act } from "@testing-library/react"
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { fakes, dataMock, ME, workspaceFor, renderWorkspace } from "./test-support/courseWorkspaceHarness.jsx";
 
-const cat = vi.hoisted(() => ({ update: null, create: null }));
+const cat = vi.hoisted(() => ({ update: null, save: null, create: null }));
 vi.mock("./academyData.js", async (orig) => ({
   ...(await dataMock(orig)),
   updateCategory: (...a) => cat.update(...a),
+  saveCategoryText: (...a) => cat.save(...a),
   createCategoryDraft: (...a) => cat.create(...a),
   setCategoryCourseOrder: vi.fn(async () => {}), setCategoryGuideOrder: vi.fn(async () => {}),
 }));
@@ -31,6 +32,7 @@ beforeEach(() => {
   fakes.save.mockReset();
   fakes.save.mockImplementation(async (_me, _cid, args) => { saved.push(args); return args.baseRev + 1; });
   cat.update = vi.fn(async () => {});
+  cat.save = vi.fn(async () => ({ ok: true, update: {} }));
   cat.create = vi.fn(async () => {});
 });
 const lastSaved = () => saved[saved.length - 1];
@@ -45,17 +47,17 @@ const nameInput = () => { const el = document.querySelector("#cw-name"); if (!el
 
 describe("category workspace failures", () => {
   test("a refused save keeps the text, says why in words, and Retry saves it", async () => {
-    cat.update = vi.fn(async () => { throw Object.assign(new Error("Missing or insufficient permissions."), { code: "permission-denied" }); });
+    cat.save = vi.fn(async () => { throw Object.assign(new Error("Missing or insufficient permissions."), { code: "permission-denied" }); });
     renderCategory("c1");
     fireEvent.change(await waitFor(() => nameInput()), { target: { value: "Lighting basics" } });
     const alert = await screen.findByRole("alert", {}, { timeout: 3000 });
     expect(alert.textContent).toMatch(/Couldn't save: the server refused the change/);
     expect(alert.textContent).not.toMatch(/insufficient/i);
     expect(nameInput().value).toBe("Lighting basics");
-    cat.update = vi.fn(async () => {});
+    cat.save = vi.fn(async () => ({ ok: true, update: { name: "Lighting basics" } }));
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/Saved/));
-    expect(cat.update.mock.calls[0][2]).toMatchObject({ name: "Lighting basics" });
+    expect(cat.save.mock.calls[0][2].values).toMatchObject({ name: "Lighting basics" });
   });
 
   test("a new category whose create fails keeps the text and stays on the page", async () => {
@@ -67,6 +69,7 @@ describe("category workspace failures", () => {
     expect(nameInput().value).toBe("Photography");
     expect(R.replace).not.toHaveBeenCalled();
     expect(cat.update).not.toHaveBeenCalled();
+    expect(cat.save).not.toHaveBeenCalled();
   });
 });
 
@@ -81,10 +84,11 @@ describe("category creation (behaviour behind the source guard in test/category-
     await new Promise((r) => setTimeout(r, 900));
     expect(cat.create).toHaveBeenCalledTimes(1);
     await act(async () => { finish(); });
-    await waitFor(() => expect(cat.update).toHaveBeenCalled(), { timeout: 3000 });
+    await waitFor(() => expect(cat.save).toHaveBeenCalled(), { timeout: 3000 });
     const newId = cat.create.mock.calls[0][1];
-    expect(cat.update.mock.calls.every((c) => c[1] === newId)).toBe(true);
-    expect(cat.update.mock.calls.at(-1)[2]).toMatchObject({ name: "Lighting" });
+    expect(cat.save.mock.calls.every((c) => c[1] === newId)).toBe(true);
+    expect(cat.save.mock.calls.at(-1)[2].values).toMatchObject({ name: "Lighting" });
+    expect(cat.update).not.toHaveBeenCalled();
     expect(R.replace).toHaveBeenCalledTimes(1);
   });
 });
