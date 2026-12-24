@@ -114,22 +114,26 @@ function isPermanent(err) {
 // Atomically claim the delivery record for an attempt. Returns
 // { status: "claimed"|"sent"|"failed"|"suppressed_quota_limit"|"in-progress",
 //   attemptCount, reserved }. A settled delivery (sent/failed/suppressed) is
-// terminal and never re-attempted; an unsettled pending/unknown one is claimable
-// (and carries its existing reservation forward via `reserved`).
+// terminal and never re-attempted; an unsettled pending/unknown one is claimable.
+// The claim records when this attempt started (lastAttemptAt, for reconcile's grace)
+// and whether the PREVIOUS attempt's outcome is uncertain (priorUncertain): a network
+// failure ("unknown") or an attempt whose lease ran out mid-send ("processing") may
+// have been accepted by the provider. reserve() uses it when a retry changes period.
 async function claimDelivery(ref, meta) {
   const now = Date.now();
   return getFirestore().runTransaction(async (tx) => {
     const s = await tx.get(ref);
     if (!s.exists) {
       tx.set(ref, { ...meta, status: "processing", attemptCount: 1, reserved: false, settled: false,
-        leaseUntil: now + LEASE_MS, createdAt: FieldValue.serverTimestamp() });
+        leaseUntil: now + LEASE_MS, lastAttemptAt: now, createdAt: FieldValue.serverTimestamp() });
       return { status: "claimed", attemptCount: 1, reserved: false };
     }
     const d = s.data();
     if (d.settled || d.status === "sent") return { status: d.status };          // terminal
     if (d.status === "processing" && d.leaseUntil && d.leaseUntil > now) return { status: "in-progress" };
     const attemptCount = (d.attemptCount || 0) + 1;
-    tx.update(ref, { status: "processing", attemptCount, leaseUntil: now + LEASE_MS });
+    const priorUncertain = d.status === "unknown" || d.status === "processing";
+    tx.update(ref, { status: "processing", attemptCount, leaseUntil: now + LEASE_MS, lastAttemptAt: now, priorUncertain });
     return { status: "claimed", attemptCount, reserved: !!d.reserved };
   });
 }
@@ -138,20 +142,38 @@ async function claimDelivery(ref, meta) {
 const MAX_EMAIL_ATTEMPTS = 5;
 
 // A transient/uncertain outcome: retry (keeping the single reservation) until the
-// attempt cap, then give up — releasing that reservation exactly once. Returns a
-// retryable status before the cap, or a terminal permanent-failure at it.
+// attempt cap, then give up — settling that reservation exactly once. Returns a
+// retryable status before the cap, or a terminal permanent-failure at it. Giving up
+// after an UNCERTAIN outcome ("unknown": the provider may have accepted it) keeps the
+// unit counted as uncertain; after a provider error it is released.
 async function retryOrGiveUp(ref, quota, period, attemptCount, transientStatus, code, msg, notificationId) {
   if (attemptCount >= MAX_EMAIL_ATTEMPTS) {
-    await quota.settleReservation(ref, "release", period, {
+    const r = await quota.settleReservation(ref, transientStatus === "unknown" ? "uncertain" : "release", period, {
       status: "failed", errorCode: "exhausted", errorMessage: String(msg || "").slice(0, 300),
       failedAt: FieldValue.serverTimestamp(),
     });
+    if (r && r.terminal) return terminalResult(r.status);   // another attempt already finished it
     logger.error("email gave up after retries", { notificationId, attempts: attemptCount });
     return { status: "failed", permanent: true };
   }
-  await ref.update({ status: transientStatus, errorCode: code, errorMessage: String(msg || "").slice(0, 300) });
+  // Only an UNSETTLED record takes the transient status: an overlapping attempt (this
+  // one's lease expired mid-send) may already have settled it — that outcome stands.
+  const done = await getFirestore().runTransaction(async (tx) => {
+    const s = await tx.get(ref);
+    const d = s.exists ? s.data() : null;
+    if (d && (d.settled || d.status === "sent")) return d.status;
+    tx.update(ref, { status: transientStatus, errorCode: code, errorMessage: String(msg || "").slice(0, 300) });
+    return null;
+  });
+  if (done) return terminalResult(done);
   logger.warn("email transient — will retry", { notificationId, attempt: attemptCount, transientStatus });
   return { status: transientStatus };
+}
+// The result for a delivery another attempt already settled (as claimDelivery reports it).
+function terminalResult(status) {
+  if (status === "sent") return { status: "already-sent" };
+  if (String(status).startsWith("suppressed")) return { status: "suppressed", reason: status };
+  return { status: "failed", permanent: true };
 }
 
 function getKey() {
@@ -179,9 +201,10 @@ function buildDigestEmail({ recipientName, items, url }) {
   return { subject: `You have ${items.length} content reminder${items.length !== 1 ? "s" : ""}`, html, text };
 }
 
-/* Shared core: claim → reserve budget ONCE → send via Resend → settle outcome
-   EXACTLY ONCE. Idempotent per notificationId, and safe to re-attempt: the single
-   reservation is reused across retries (never re-reserved) and the same Resend
+/* Shared core: claim → reserve (every attempt) → send via Resend → settle outcome
+   EXACTLY ONCE. Idempotent per notificationId, and safe to re-attempt: a retry in the
+   same UTC day reuses the single reservation; a retry in a later UTC day/month moves
+   it there only if that period's caps allow (reserve()); and the same Resend
    idempotency key means a re-send never double-delivers. Never throws. */
 async function _deliver({ notificationId, to, type, priority, subject, html, text, meta }) {
   const quota = require("./emailQuota");
@@ -206,21 +229,25 @@ async function _deliver({ notificationId, to, type, priority, subject, html, tex
     return { status: "failed", permanent: true };            // other already-settled terminal
   }
 
-  // Reserve budget EXACTLY ONCE (atomic with the doc flag; a retry reuses it).
-  if (!claim.reserved) {
-    const res = await quota.reserve({ type, priority, period, deliveryRef: ref });
-    if (!res.allowed) {
-      logger.warn("email suppressed by quota", { notificationId, type, reason: res.reason, usedPct: res.usedPct });
-      return { status: "suppressed", reason: res.reason };
-    }
-    // MONTHLY usage alerts are now driven by AUTHORITATIVE Resend account usage (see
-    // resendUsage.js), not this app's internal counter — so only the app's own DAILY
-    // safety-cap alert is raised from the send path here.
-    if (res.dailyAlert) {
-      try { await quota.alertAdmins({ monthlyThresholds: [], daily: true, period, usedPct: res.usedPct }); }
-      catch (e) { logger.warn("quota daily-cap alert failed", { error: e.message }); }
-    }
+  // Reserve on every attempt (atomic with the doc flag): a same-day retry reuses the one
+  // reservation, a retry in a later UTC period is checked against that period's caps.
+  let res;
+  try { res = await quota.reserve({ type, priority, period, deliveryRef: ref }); }
+  catch (e) { logger.error("email reserve failed", { notificationId, error: e.message });
+    return retryOrGiveUp(ref, quota, period, claim.attemptCount, "pending", "reserve", "reservation failed", notificationId); }
+  if (!res.allowed) {
+    if (res.terminal) return terminalResult(res.status);   // another attempt already settled it
+    logger.warn("email suppressed by quota", { notificationId, type, reason: res.reason, usedPct: res.usedPct });
+    return { status: "suppressed", reason: res.reason };
   }
+  // MONTHLY usage alerts are now driven by AUTHORITATIVE Resend account usage (see
+  // resendUsage.js), not this app's internal counter — so only the app's own DAILY
+  // safety-cap alert is raised from the send path here.
+  if (res.dailyAlert) {
+    try { await quota.alertAdmins({ monthlyThresholds: [], daily: true, period, usedPct: res.usedPct }); }
+    catch (e) { logger.warn("quota daily-cap alert failed", { error: e.message }); }
+  }
+  const held = res.period ? { heldPeriod: res.period } : {};
 
   const payload = { from: SENDER, to, subject, html, text };
   if (REPLY_TO) payload.reply_to = REPLY_TO;
@@ -242,10 +269,11 @@ async function _deliver({ notificationId, to, type, priority, subject, html, tex
     if (c.kind === "quota") {
       // Release the reservation (no email went out) and record a TERMINAL
       // suppressed_quota_limit status — this is quota exhaustion, not a generic failure.
-      await quota.settleReservation(ref, "release", period, {
+      const r = await quota.settleReservation(ref, "release", period, {
         status: "suppressed_quota_limit", failedAt: FieldValue.serverTimestamp(),
         errorCode: String(error.name || "quota_exceeded"), errorMessage: String(error.message || "").slice(0, 300),
       });
+      if (r && r.terminal) return terminalResult(r.status);  // an overlapping attempt already settled it
       // Operational alert only (deduped per UTC period — an application notification bucket,
       // NOT a provider reset window, and it never influences reserve() or delivery eligibility).
       if (c.scope === "daily") {
@@ -259,10 +287,11 @@ async function _deliver({ notificationId, to, type, priority, subject, html, tex
       return { status: "suppressed", reason: `${c.scope}_quota_exceeded` };
     }
     if (c.kind === "permanent") {
-      await quota.settleReservation(ref, "failed", period, {
+      const r = await quota.settleReservation(ref, "failed", period, {
         status: "failed", failedAt: FieldValue.serverTimestamp(),
         errorCode: String(error.statusCode || ""), errorMessage: String(error.message || "").slice(0, 300),
       });
+      if (r && r.terminal) return terminalResult(r.status);  // an overlapping attempt already settled it
       logger.error("email send failed (permanent)", { notificationId, code: error.statusCode });
       return { status: "failed", permanent: true };
     }
@@ -272,7 +301,11 @@ async function _deliver({ notificationId, to, type, priority, subject, html, tex
   const settle = await quota.settleReservation(ref, "sent", period, {
     status: "sent", providerMessageId: (data && data.id) || "", sentAt: FieldValue.serverTimestamp(),
     errorCode: "", errorMessage: "",
-  });
+  }, held);
+  // A success after the record was released without an answer (given up on, reconciled)
+  // turns it into "sent" and counts it once (settleReservation); any other already-settled
+  // record is left as it is. The send itself happened, so the caller still sees "sent".
+  if (settle && settle.terminal && settle.status !== "sent") logger.warn("email sent after its delivery record was settled", { delivery: hashId(notificationId), recordStatus: settle.status });
   // Sanitized settlement stage — pairs with the "email send stage" log via the delivery
   // hash so a stuck panel can be traced to record-failure vs settle-failure.
   logger.info("email settle stage", {
@@ -282,11 +315,16 @@ async function _deliver({ notificationId, to, type, priority, subject, html, tex
   return { status: "sent", providerMessageId: (data && data.id) || "", usageRecordError: sent.usageRecordError || null };
 }
 
+// Approved (or admin) AND not disabled — `disabled` is the kill switch: a disabled or
+// removed account never gets email even while its profile still says "approved"
+// (same rule as isActive in lib.js).
+const activeRecipient = (user) => !!user && user.disabled !== true && (user.status === "approved" || user.role === "admin");
+
 /* One notification email. Idempotent per `notificationId`. */
 async function sendNotificationEmail({ user, type, title, body, taskId = "", eventId = "", url, notificationId, whenText = "", priority = "" }) {
   const to = user && user.email;
   if (!validEmail(to)) { logger.warn("email skipped: invalid recipient", { notificationId, type }); return { status: "skipped", reason: "invalid-email" }; }
-  if (!(user.status === "approved" || user.role === "admin")) return { status: "skipped", reason: "inactive-user" };
+  if (!activeRecipient(user)) return { status: "skipped", reason: "inactive-user" };
   const link = url && url.startsWith("http") ? url : `${APP_URL}${url || "/"}`;
   const { subject, html, text } = buildEmail({ type, title, body, recipientName: user.name, url: link, whenText });
   const meta = { notificationId, userId: user.uid, recipientEmail: to, notificationType: type, taskId, eventId, provider: "resend", idempotencyKey: notificationId };
@@ -297,7 +335,7 @@ async function sendNotificationEmail({ user, type, title, body, taskId = "", eve
 async function sendDigestEmail({ user, items, notificationId }) {
   const to = user && user.email;
   if (!validEmail(to)) return { status: "skipped", reason: "invalid-email" };
-  if (!(user.status === "approved" || user.role === "admin")) return { status: "skipped", reason: "inactive-user" };
+  if (!activeRecipient(user)) return { status: "skipped", reason: "inactive-user" };
   if (!items || !items.length) return { status: "skipped", reason: "empty" };
   const { subject, html, text } = buildDigestEmail({ recipientName: user.name, items, url: `${APP_URL}/` });
   const meta = { notificationId, userId: user.uid, recipientEmail: to, notificationType: "reminder_digest", provider: "resend", idempotencyKey: notificationId };
@@ -504,4 +542,7 @@ async function sendTest(rawTo) {
   return testOutcome(res);
 }
 
-module.exports = { resendApiKey, SENDER, sendNotificationEmail, sendDigestEmail, sendTest, validEmail, normalizeEmail, classifyResend, resendPostSend, classifyProviderError, parseIntHeader, quotaUnits, pickDiagnosticHeaders, testOutcome };
+module.exports = { resendApiKey, SENDER, sendNotificationEmail, sendDigestEmail, sendTest, validEmail, normalizeEmail, classifyResend, resendPostSend, classifyProviderError, parseIntHeader, quotaUnits, pickDiagnosticHeaders, testOutcome,
+  retryOrGiveUp, // exported for emulator tests (a late transient outcome never rewrites a settled delivery)
+  claimDelivery, // exported for emulator tests (claims interleaved with reconcile and settlement)
+};

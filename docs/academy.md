@@ -9,8 +9,8 @@
 > list, instructors, or landscape category cards, the v4 section below wins.
 
 A learning section inside the IFC Creatives Board. Members take short courses in
-Photography, Videography, Graphic Design and Social Media; admins and course
-instructors build them. Navigation label: **Learn** (`/learn`).
+Photography, Videography, Graphic Design and Social Media; Academy editors
+(admins, and members an admin flags `academyEditor: true`) build them. Navigation label: **Learn** (`/learn`).
 
 This document is the reference for the data model, the security model, video
 providers and their tracking limitations, image handling, completion rules and
@@ -150,7 +150,7 @@ Code: `src/nav.js` (routes), `src/Academy.jsx` (learner UI), `src/AcademyManage.
 | Role | Who | Can |
 | --- | --- | --- |
 | Learner | any approved member (`status: approved`, or admin) | view published courses, keep progress, take quizzes, comment |
-| Course editor | admin, or the course's `instructorUid` | create (admin only) / edit / preview / publish / unpublish / archive the course, manage lessons, quizzes, images, moderate + pin comments |
+| Academy editor | an approved admin, or an approved member with `academyEditor: true` (`isAcademyEditor` in `firestore.rules`). A global role: `instructorUid` grants nothing | create / edit / preview / publish / unpublish / archive courses, manage lessons, quizzes, images, resources, paths and topics, moderate + pin comments. Category records are admin-only |
 | Leader | admin, or `lead: true` | view every learner's progress + attempt counts for a course |
 
 Drafts and archived courses are invisible to learners — enforced in the UI
@@ -541,14 +541,24 @@ if the path later changes they see "You completed this path on …. It has
 changed since." (learner-only; leader views show live progress).
 
 ### Course deletion: retryable clean-up (v5)
-`src/academyDeletion.js` runs: record a pending entry
-(`academySettings/pendingCleanup`, admin-only) → delete lessons, comments,
-quiz keys, then the course doc → delete learners' progress + quiz attempts →
-delete app-owned images → clear the pending entry only if everything
-succeeded. A failure before the course doc is gone is shown in the confirmation
-dialog (run it again to resume). A failure afterwards leaves a banner on
-the Academy workspace home (`/learn/manage`) with **Retry clean-up**; every step is idempotent and
-an already-deleted image counts as done. Unit-tested with injected failures.
+`src/academyDeletion.js` runs: add the course's images to its pending entry
+(`academySettings/pendingCleanup`, admin-only; a transaction that adds to the
+entry, never replaces it) → delete lessons, comments, quiz keys, then the
+course doc → delete learners' progress + quiz attempts → for each app-owned
+image, check its references (server reads only) right before deleting it →
+remove from the entry only the images this run resolved, and drop the entry
+only if everything succeeded. An image check has three outcomes: referenced
+elsewhere (kept; resolved), unreferenced (deleted; "not found" counts as done),
+or **unknown** — a query failed or could only be answered from the local cache
+— which deletes nothing and keeps the image pending. A course whose entry would
+exceed 1,000 images is refused before anything is deleted. A failure before the
+course doc is gone is shown in the confirmation dialog (run it again to
+resume). A failure afterwards leaves a banner on the Academy workspace home
+(`/learn/manage`) with **Retry clean-up**, which reports its outcome; every step
+is idempotent. Unit-tested with injected failures (`src/academyDeletion.test.js`)
+and end to end against the real data layer (`src/academyImageRefs.ui.test.jsx`).
+Quick guides have no pending entry: an image whose check is unknown is kept and
+the deletion message says some clean-up couldn't be finished.
 
 ---
 
@@ -689,7 +699,11 @@ learning paths already point (`courses/{cid}`, `…/lessons/{lid}`,
 ### Categories
 *New category* creates a **hidden** record with a provisional slug id
 (`name-xxxx`) as soon as it has a name or needs an id for a cover — no
-save-and-reopen. It stays private until *Make visible*. `courseOrder` (list of
+save-and-reopen. The id is added to `academySettings/categoryIndex.hidden` with
+`arrayUnion` in the same batch, so two categories created at once both
+stay hidden (a whole-list rewrite from a stale copy could drop one). Rules allow
+at most two ids added and two removed per index write (a category plus one
+legacy alias). It stays private until *Make visible*. `courseOrder` (list of
 course ids) on the category record sets the order learners see; courses not in
 it follow the original order (level, then newest published). Learner and
 workspace lists use the same function (`orderCourses`).
@@ -828,8 +842,8 @@ filename/host fallback. Custom names are never overwritten.
 * **Shared images.** An image is deleted for a course only if it's in that
   course's own folder AND no other course, course draft, lesson (live or
   draft), quick guide, learning path or category still references it. If that
-  check can't run, nothing is deleted and the clean-up stays pending for
-  *Retry clean-up*.
+  check can't run (or could only be answered from the local cache), nothing is
+  deleted and the clean-up stays pending for *Retry clean-up*.
 
 **Deploy additions (not run anywhere):**
 * `firestore.rules`: `mdVersion` (1 or 2) allowed on courses, course drafts,

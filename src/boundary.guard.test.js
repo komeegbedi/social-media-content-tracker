@@ -46,7 +46,18 @@ test("the editor never receives raw tasks for workload, and never opens on Trash
   assert.ok(!/allTasks=\{tasks\}/.test(src), "allTasks must be activeTasks, not raw tasks");
   assert.match(src, /allTasks=\{activeTasks\}/);
   // Edit target resolves from activeTasks only (a trashed id → undefined → no editor).
-  assert.match(src, /editTaskObj = editTask && editTask !== "new" \? activeTasks\.find/);
+  assert.match(src, /liveEditObj = editTask && editTask !== "new" \? activeTasks\.find/);
+  // The only other source is the copy of an editor ALREADY OPEN for this same id (kept when
+  // that task is trashed meanwhile, so input isn't lost): it's only ever taken from the live
+  // active task, and dropped as soon as the target id changes — a deep link can't use it.
+  assert.match(src, /if \(liveEditObj\) lastEditObj\.current = liveEditObj;/);
+  assert.match(src, /lastEditObj\.current\.id !== editTask\) lastEditObj\.current = null;/);
+  assert.match(src, /const editTaskObj = liveEditObj \|\| lastEditObj\.current;/);
+  // …and an editor kept on trashed content can't save.
+  assert.match(src, /gone=\{editTaskGone\}/);
+  const editor = src.slice(src.indexOf("function TaskEditor("), src.indexOf("function CrewRow("));
+  assert.match(editor, /const doSave = async \(withSoloOwner, force = \[\]\) => \{\s*if \(gone\) return;/);
+  assert.match(editor, /disabled=\{saving \|\| gone \|\|/);
   assert.ok(!/task=\{editTask==="new"\?null:tasks\.find/.test(src), "old raw-tasks edit resolution is gone");
 });
 

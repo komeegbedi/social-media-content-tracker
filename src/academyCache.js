@@ -106,7 +106,12 @@ export const sharedStats = () => ({ open: subs.size, lingering: lingering.size, 
 
 /* ---- images ---------------------------------------------------------------- */
 export const IMAGE_CACHE_MAX = 120;
-const urls = new Map(); // path → { url, refs } (insertion order = LRU order)
+const urls = new Map(); // path → { url } (insertion order = LRU order)
+/* Pins count the consumers showing a path, independently of the cache entry:
+   a consumer that mounts before its image is cached still holds a pin, so its
+   release can never take away another consumer's. Pins are not session data
+   (they're released when those consumers unmount), so sign-out keeps them. */
+const pins = new Map(); // path → count
 export function cachedImageUrl(path) {
   const e = urls.get(path);
   if (!e) return null;
@@ -114,27 +119,39 @@ export function cachedImageUrl(path) {
   return e.url;
 }
 /* `g`: the session generation the download started in; a late result from a
-   previous session is revoked instead of cached. Returns whether it was kept. */
+   previous session is revoked instead of cached (returns false). Otherwise
+   returns the URL now cached for the path. The FIRST stored URL wins: uploads
+   use versioned paths, so every URL for a path shows the same image, and a late
+   duplicate download (e.g. one that timed out, then finished after a retry)
+   must never replace — and revoke — a URL a component may already be showing. */
 export function storeImageUrl(path, url, g = gen) {
   if (g !== gen) { try { URL.revokeObjectURL(url); } catch { /* ignore */ } return false; }
   const old = urls.get(path);
-  if (old && old.url !== url) { try { URL.revokeObjectURL(old.url); } catch { /* ignore */ } }
-  urls.set(path, { url, refs: old?.refs || 0 });
+  if (old) {
+    if (old.url !== url) { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }
+    return cachedImageUrl(path);
+  }
+  urls.set(path, { url });
   evictImages();
-  return true;
+  return url;
 }
-export function retainImage(path) { const e = urls.get(path); if (e) e.refs += 1; }
-export function releaseImage(path) { const e = urls.get(path); if (e && e.refs > 0) e.refs -= 1; evictImages(); }
+export function retainImage(path) { pins.set(path, (pins.get(path) || 0) + 1); }
+export function releaseImage(path) {
+  const n = (pins.get(path) || 0) - 1;
+  if (n > 0) pins.set(path, n); else pins.delete(path);
+  evictImages();
+}
 function evictImages() {
   if (urls.size <= IMAGE_CACHE_MAX) return;
   for (const [p, e] of urls) {
     if (urls.size <= IMAGE_CACHE_MAX) break;
-    if (e.refs > 0) continue;
+    if (pins.get(p) > 0) continue;
     urls.delete(p);
     try { URL.revokeObjectURL(e.url); } catch { /* ignore */ }
   }
 }
 export const imageCacheSize = () => urls.size;
+export const _clearImagePinsForTests = () => pins.clear();
 
 const clearHooks = new Set();
 export const onAcademyClear = (fn) => { clearHooks.add(fn); return () => clearHooks.delete(fn); };

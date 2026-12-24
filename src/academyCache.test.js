@@ -102,6 +102,52 @@ test("images: a download that finishes after sign-out is revoked, never cached; 
   assert.equal(imageCacheSize(), 0);
 });
 
+test("images (1.8): a late duplicate download never replaces or revokes the URL already cached for a path", () => {
+  assert.equal(storeImageUrl("academy/covers/c/v1.jpg", "blob:2"), "blob:2");
+  retainImage("academy/covers/c/v1.jpg");                                  // on screen
+  assert.equal(storeImageUrl("academy/covers/c/v1.jpg", "blob:1-late"), "blob:2", "the first stored URL wins");
+  assert.equal(cachedImageUrl("academy/covers/c/v1.jpg"), "blob:2");
+  assert.deepEqual(revoked, ["blob:1-late"], "only the late duplicate is revoked");
+  releaseImage("academy/covers/c/v1.jpg");
+});
+
+test("images (1.8): a pin taken before the image was cached still protects it from eviction", () => {
+  retainImage("q");                                                         // mounted while still loading
+  storeImageUrl("q", "blob:q");
+  for (let i = 0; i < IMAGE_CACHE_MAX; i++) storeImageUrl(`fill${i}`, `blob:f${i}`);
+  assert.equal(cachedImageUrl("q"), "blob:q", "still on screen: kept");
+  assert.ok(!revoked.includes("blob:q"));
+  releaseImage("q");
+  for (let i = 0; i < IMAGE_CACHE_MAX; i++) storeImageUrl(`more${i}`, `blob:m${i}`); // (the read above touched q)
+  assert.equal(cachedImageUrl("q"), null, "no longer pinned: evictable");
+  assert.equal(revoked.filter((u) => u === "blob:q").length, 1, "revoked exactly once");
+});
+
+test("images (1.8): one consumer's release never removes another consumer's pin", () => {
+  retainImage("shared");                                                    // X mounts before the image exists
+  storeImageUrl("shared", "blob:s");
+  retainImage("shared");                                                    // Y mounts after it loaded
+  releaseImage("shared");                                                   // X unmounts
+  for (let i = 0; i < IMAGE_CACHE_MAX + 5; i++) storeImageUrl(`g${i}`, `blob:g${i}`);
+  assert.equal(cachedImageUrl("shared"), "blob:s", "Y still shows it: kept");
+  releaseImage("shared");                                                   // Y unmounts
+  for (let i = 0; i < IMAGE_CACHE_MAX; i++) storeImageUrl(`after${i}`, `blob:a${i}`);
+  assert.equal(cachedImageUrl("shared"), null);
+  assert.equal(revoked.filter((u) => u === "blob:s").length, 1);
+});
+
+test("images (1.8): pins outlive a sign-out (they count mounted consumers) and never underflow", () => {
+  retainImage("p-signout");
+  clearAcademySession();
+  releaseImage("p-signout");
+  releaseImage("p-signout");                                                // an extra release is harmless
+  retainImage("p-signout");
+  storeImageUrl("p-signout", "blob:ps");
+  for (let i = 0; i < IMAGE_CACHE_MAX + 1; i++) storeImageUrl(`h${i}`, `blob:h${i}`);
+  assert.equal(cachedImageUrl("p-signout"), "blob:ps", "the one remaining pin still protects it");
+  releaseImage("p-signout");
+});
+
 test("Try again: an ENDED listener restarts in place for its current readers (loading first, never the old error); a live one is untouched", () => {
   const f = fake(); let notified = 0;
   const s = acquireShared("q:cats", f.start, INIT); s.listeners.add(() => { notified += 1; });

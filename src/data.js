@@ -1242,9 +1242,14 @@ export const isProductionMember = (user) => isApproved(user) && !isQA(user);
 export const isAvailable = (user) => !(user && user.available === false);
 
 // Eligible to be picked / recommended / auto-assigned for production RIGHT NOW:
-// a production member (never QA) who is available. THE gate for every staffing
-// query and picker.
-export const isAssignable = (user) => isProductionMember(user) && isAvailable(user);
+// an ACTIVE production member (never QA, never disabled) who is available. THE gate
+// for every staffing query and picker (owner and crew pickers, auto-assign, the
+// removal reassignment picker), mirroring the server (bulkAssign's isActive,
+// reassignTargetIssue in functions/taskDetach.js). isProductionMember deliberately
+// stays a membership test: the Team capacity view still shows a disabled member's
+// remaining work, and pickers keep showing a task's CURRENT owner even when that
+// person can no longer be chosen.
+export const isAssignable = (user) => isActiveUser(user) && isProductionMember(user) && isAvailable(user);
 
 // Permission/role chips shown on a person card.
 export function roleChips(user) {
@@ -2163,7 +2168,7 @@ export function tokenSegments(text, spans = []) {
 // collapse to one. New subcollection comments (server timestamp) never collide with
 // a legacy one.
 export function commentKey(c) {
-  return `${c.who ?? ""} ${c.txt ?? ""} ${tmMillis(c.tm)}`;
+  return `${c.who ?? ""}\u0000${c.txt ?? ""}\u0000${tmMillis(c.tm)}`;
 }
 
 // Union of embedded + subcollection comments, deduped by identity (the canonical

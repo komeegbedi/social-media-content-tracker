@@ -34,8 +34,23 @@ const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => obj && obj[k] 
 // New text is authored in Markdown format version 2 (escapes); existing records
 // without `mdVersion` stay version 1 (legacy rules) until edited visually.
 export const blankCourse = (category = "") => ({ mdVersion: 2, title: "", category, level: "beginner", about: "", outcomes: [], requirements: [], cover: null, previewVideo: null, topicIds: [], topics: [], modules: [{ id: "m1", title: "", lessonIds: [] }] });
-export const isMeaningfulCourse = (course, lessons) =>
-  !!(String(course.title || "").trim() || course.cover || String(course.about || "").trim() || Object.keys(lessons || {}).length);
+// Anything the author has entered on the new-course screen counts, not only the
+// title/cover/about/lessons: otherwise the first save is skipped and edits to
+// the other fields (sections, outcomes, topics, trailer…) are silently lost.
+const filledText = (v) => !!String(v ?? "").trim();
+const anyFilled = (arr) => Array.isArray(arr) && arr.some(filledText);
+export const isMeaningfulCourse = (course, lessons) => {
+  const c = course || {};
+  const mods = Array.isArray(c.modules) ? c.modules : [];
+  const prior = c.priorKnowledge || {};
+  return !!(filledText(c.title) || c.cover || filledText(c.about) || Object.keys(lessons || {}).length
+    || anyFilled(c.outcomes) || anyFilled(c.requirements)
+    || (Array.isArray(c.topicIds) && c.topicIds.length) || (Array.isArray(c.topics) && c.topics.length)
+    || c.previewVideo
+    || (Array.isArray(prior.courseIds) && prior.courseIds.length) || filledText(prior.note)
+    || mods.length > 1 || mods.some((m) => filledText(m?.title))
+    || (c.level && c.level !== "beginner"));
+};
 
 /* Working copy from the live docs (first edit of a published/legacy course). */
 export function draftFromLive(liveCourse, liveLessons, quizKeys = {}) {
@@ -68,6 +83,44 @@ export function normalizeOutline(course, lessons) {
 }
 
 export const hasUnpublishedChanges = (head) => !!head && Number(head.rev || 0) > Number(head.publishedRev || 0);
+
+/* Which draft lesson docs a save writes. The editor records only WHICH lessons were
+   touched; whether each is written or deleted is decided from the model being saved:
+   present → upsert, absent → delete. So a lesson removed and then restored (Undo) while a
+   save was in flight is written, never deleted, and no doc gets two operations in one
+   transaction (a set followed by a delete would leave it deleted). */
+export function planDraftLessonWrites(lessons, touchedIds, { writeAll = false } = {}) {
+  const have = lessons || {};
+  const touched = [...new Set(touchedIds || [])].filter(Boolean);
+  const upserts = writeAll ? Object.keys(have) : touched.filter((id) => have[id]);
+  const deletes = touched.filter((id) => !have[id]);
+  return { upserts, deletes };
+}
+
+/* The draft head only ever moves forward: a refresh that read the server before our own
+   later save committed must not move rev/publishedRev back (the next save would then
+   look like a conflict). Use it only for a head THIS editor's own confirmed operation
+   produced (its publish); a head read from the server goes through refreshHead. */
+export function mergeHead(local, server) {
+  const l = local || {}, s = server || {};
+  return { ...l, ...s,
+    rev: Math.max(Number(l.rev || 0), Number(s.rev || 0)),
+    publishedRev: Math.max(Number(l.publishedRev || 0), Number(s.publishedRev || 0)) };
+}
+
+/* A refresh of the PUBLISHED side (after a publish, or "refresh status"). The editing
+   baseline `rev` is the revision whose content this editor holds: a refresh never
+   changes it, in either direction — adopting a newer server rev without its content
+   would let the next save overwrite another editor's work, and a stale read must not
+   move it back. publishedRev only moves forward. A response older than what the editor
+   already knows about the published side (`stale`) must not replace the published data.
+   `remoteAhead`: the server holds a newer draft than this editor's baseline. */
+export function refreshHead(local, server) {
+  const l = local || {}, s = server || {};
+  const rev = Number(l.rev || 0), sRev = Number(s.rev || 0);
+  const lPub = Number(l.publishedRev || 0), sPub = Number(s.publishedRev || 0);
+  return { head: { ...l, rev, publishedRev: Math.max(lPub, sPub) }, remoteAhead: sRev > rev, remoteRev: sRev, stale: sPub < lPub };
+}
 
 /* Image references (app-owned uploads) — used so clean-up never deletes an
    image still referenced by EITHER the draft or the published version. */
@@ -165,16 +218,21 @@ export function courseTimeFacts(lessons, fmtMin = (m) => `${m} min`) {
   const b = part(bon);
   return { required: part(req), bonus: bon.length ? `${bon.length} bonus lesson${bon.length === 1 ? "" : "s"}${b.length ? `: ${b.join(", ")}` : ""}` : null };
 }
+// Rounded to the nearest minute ONCE, then split — so 59 min 59 s is "1 h",
+// never "60 min", and 1 h 59 min 59 s is "2 h", never "1 h 60 min". Under half
+// a minute shows seconds. Absent, negative or non-finite input shows nothing.
 export function formatRuntime(sec) {
-  const s = Math.round(Number(sec) || 0);
-  if (!s) return "";
-  const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
+  const s = Math.round(Number(sec));
+  if (!Number.isFinite(s) || s <= 0) return "";
+  const total = Math.round(s / 60);
+  if (!total) return `${s} s`;
+  const h = Math.floor(total / 60), m = total % 60;
   if (h) return m ? `${h} h ${m} min` : `${h} h`;
-  return m ? `${m} min` : `${s} s`;
+  return `${m} min`;
 }
 export const formatClock = (sec) => {
-  const s = Math.round(Number(sec) || 0);
-  if (!s) return "";
+  const s = Math.round(Number(sec));
+  if (!Number.isFinite(s) || s <= 0) return "";
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
   return h ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
 };

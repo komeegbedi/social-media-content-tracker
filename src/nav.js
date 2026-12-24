@@ -164,6 +164,15 @@ const params = (search) =>
    `redirect` is a hint the React layer applies with <Navigate replace> — it
    covers /home normalisation, the reserved /team/:memberId route, and unknown
    paths. Legacy ?tab=/?task= migration is handled separately by migrate(). */
+/* The task id of a task-drawer path (/content/:id), or null for any other path. Used to
+   tell "the drawer closed" apart from a page navigation (focus handling, KB-02). */
+export function drawerTaskId(pathname) {
+  const path = pathname && pathname !== "/" && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+  const m = String(path || "").match(/^\/content\/([^/]+)$/);
+  if (!m) return null;
+  try { return decodeURIComponent(m[1]); } catch { return m[1]; }
+}
+
 export function parseLocation(pathname, search) {
   const p = params(search);
   const base = {

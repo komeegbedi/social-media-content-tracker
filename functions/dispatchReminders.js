@@ -6,7 +6,12 @@
    notifications, records the outcome, and retries transient failures. Once a
    day at the configured local hour it also emits a leadership follow-up digest.
 
-   Push + email delivery are added in Slices 4–5; this slice delivers in-app. */
+   Channels come from each reminder instance (`channels`). In-app and push go
+   out per reminder through notifyUsers (push only where the person hasn't
+   switched it off). Email is never sent per reminder: an instance that includes
+   email adds a line to each eligible recipient's daily digest (reminderDigest.js),
+   sent once per person per day, which re-checks eligibility and preferences at
+   send time. */
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { logger } = require("firebase-functions/v2");
 const {
@@ -160,7 +165,8 @@ async function runDailyStages({ leadership, overdue, date, log = logger }) {
 async function runDispatch() {
   const now = new Date();
   const execId = `${now.getTime()}_${Math.random().toString(36).slice(2, 8)}`;
-  const { list: users, byName, byUid } = await loadUsers();
+  const { list: users, byUid } = await loadUsers();
+  const nameIndex = indexUsersByName(users);   // legacy owner-name fallback (duplicates never resolve)
   const settings = await loadSettings();
 
   const dueSnap = await db.collection("reminderInstances")
@@ -187,7 +193,7 @@ async function runDispatch() {
         await snap.ref.update({ status: "skipped", processedAt: FieldValue.serverTimestamp() });
         skipped++; continue;
       }
-      const recipients = resolveTaskRecipients(inst.recipients, task, users, byName)
+      const recipients = resolveTaskRecipients(inst.recipients, task, users, { byUid, nameIndex, taskId: inst.taskId })
         .map((uid) => byUid[uid]).filter(Boolean);
       const dueText = relativeDue(task.postDate);
       const dispTitle = formatContentTitle(task.title);   // Title Case for reminder text + email digest
@@ -203,7 +209,7 @@ async function runDispatch() {
       if ((inst.channels || []).includes("email")) {
         for (const u of recipients) {
           if (!isActive(u) || !emailAllow(u) || !prefsAllow(u, "reminder")) continue;
-          await enqueueDigestItem(u.uid, today, { taskId: inst.taskId, title: dispTitle, dueText });
+          await enqueueDigestItem(u.uid, today, { taskId: inst.taskId, title: dispTitle, dueText, roles: (inst.recipients && inst.recipients.length ? inst.recipients : ["owner"]) });
         }
       }
       await snap.ref.update({ status: "processed", processedAt: FieldValue.serverTimestamp(), lastError: "" });
@@ -211,8 +217,10 @@ async function runDispatch() {
     } catch (e) {
       failed++;
       const msg = String((e && e.message) || e).slice(0, 300);
+      // A terminal failure gets processedAt like every other terminal state, so
+      // retention (cleanupRetention, by processedAt) removes it in time.
       await snap.ref.update(inst.attempts >= MAX_ATTEMPTS
-        ? { status: "failed", lastError: msg }
+        ? { status: "failed", lastError: msg, processedAt: FieldValue.serverTimestamp() }
         : { status: "pending", leaseUntil: null, claimedBy: null, lastError: msg });
     }
   }

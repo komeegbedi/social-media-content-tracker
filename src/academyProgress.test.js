@@ -212,3 +212,11 @@ test("publishIssues: structured, field-addressable; the old blocker wording is u
   assert.ok(long.length <= 40 && /^[a-z0-9-]+$/.test(long), long);
   assert.equal(categoryIdFromName("Testing 123", "ab12"), "testing-123-ab12");
 });
+
+import { formatDuration as fmtDurationGuard } from "./academyProgress.js";
+test("formatDuration: hours and minutes from one rounded total; absent, negative or non-finite shows nothing", () => {
+  assert.equal(fmtDurationGuard(59.6), "1 h");
+  assert.equal(fmtDurationGuard(119.5), "2 h");
+  assert.equal(fmtDurationGuard(61), "1 h 1 min");
+  for (const bad of [0, -5, NaN, Infinity, "x", undefined]) assert.equal(fmtDurationGuard(bad), "", String(bad));
+});

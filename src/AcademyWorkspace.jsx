@@ -28,28 +28,33 @@ import {
   InformationCircleIcon, CloudArrowUpIcon, NoSymbolIcon, FolderIcon, QueueListIcon,
 } from "@heroicons/react/24/outline";
 import { BusyButton, Skeleton } from "./loading.jsx";
+import { runPublishPhases } from "./academyPublishFlow.js";
 import { useMediaQuery } from "./overlay.jsx";
 import { Toggle } from "./controls.jsx";
 import { ConfirmDialog } from "./App.jsx";
-import { useBlocker, useNavigate } from "react-router-dom";
+import { useBlocker, useLocation } from "react-router-dom";
+import { UNSAVED_STATES, shouldHoldLeave, heldStep } from "./academyLeaveGuard.js";
 import { learnManagePath, learnPreviewPath, learnPath, learnCategoryPath, learnPreviewCategoryPath } from "./nav.js";
 import {
   ACADEMY_LEVELS, LESSON_KINDS, lessonKindMeta, mergeCategories, categoryIn, isAcademyAdmin, isAcademyEditor,
   publishBlockers, publishIssues, flatLessons, orderedCurriculum, toMs, newId, normalizeCategory, DEFAULT_PASS_MARK, quizMode,
   prerequisitesOf, validatePrerequisites, dependentsOf, MAX_PREREQUISITES, eligiblePrerequisites,
 } from "./academyProgress.js";
-import { parseVideoLink, videoFromRecord, videoRecord, VIDEO_PROVIDERS } from "./academyVideo.js";
+import { parseVideoLink, videoFromRecord, videoRecord, videoInputState, UNRESOLVED_VIDEO_MESSAGE, VIDEO_PROVIDERS } from "./academyVideo.js";
+import { planBulkVideos, leftoverLines, bulkSummary, bulkVideoKey, BULK_VIDEO_MAX, SECTION_LESSON_MAX } from "./academyBulkVideos.js";
+import { capacityRefusal } from "./academyCapacity.js";
 import { blankCourse, hasUnpublishedChanges, courseRuntime, formatRuntime, formatClock } from "./academyDrafts.js";
 import { moveId, outlineRows, moveLessonInOutline, moveLessonToModule, insertLesson, removeLesson, orderCourses, lessonPosition, moveModule, moduleIndexFromSlot, outlineSpan, outlineCanDrop,
   NO_SECTION, isNamedSection, namedSections, topNoSectionId, ensureNoSection, defaultSectionName, addSection, renameSection, removeSectionTo, moveLessonToGroup, describeDrop, dropGroup, moveSectionAmongNamed,
   lessonDestinations, ungroupedLabel } from "./academyOrder.js";
 import {
   useCategoryRecords, useCategoryIndex, useCategoryArt, useCourses, useCourseDrafts, createCategoryDraft, newCategoryId,
-  updateCategory, setCategoryHidden, reorderCategories, setCategoryCourseOrder, createDefaultCategories, deleteImage,
+  updateCategory, saveCategoryText, setCategoryHidden, reorderCategories, setCategoryCourseOrder, createDefaultCategories, deleteImage,
   newCourseId, newLessonId, publishCourseDraft, discardNeverPublishedDraft, deleteCourseHard, setCourseStatus,
   usePendingCleanup, pathsUsingCourse, coursesRecommending, fetchVideoMetadata, loadCourseWorkspace,
   useGuides, useGuideDrafts, setCategoryGuideOrder, loadGuideWorkspace, publishGuideDraft,
 } from "./academyData.js";
+import { CATEGORY_TEXT_FIELDS, CATEGORY_FIELD_LABELS, storedCategoryText, categoryTextOf, changedCategoryFields, baselineAfterSubmittedSave, reconcileCategoryForm, resolveCategoryConflict } from "./academyCategoryEdit.js";
 import { categoryReadState } from "./academyBootstrap.js";
 import { StarterCategoriesSetup, CategoryReadError } from "./academyCategorySetup.jsx";
 import { categoryCourseGroups, readinessOf, runCategoryPublish, outcomeSummary } from "./academyBulkPublish.js";
@@ -68,7 +73,7 @@ import { AnchoredMenu, MenuButton } from "./academyMenu.jsx";
 import { useOnline, requireOnline } from "./useOnline.js";
 import {
   useCourseDraft, SaveStatus, RichTextField, LinkList, QuizEditor, AddContentMenu, ContentChoices, SmallDialog, MoveDialog,
-  PublishCheckCtx, usePublishErr, saveErrorText,
+  PublishCheckCtx, usePublishErr, useUnresolvedInput, saveErrorText, revealField,
 } from "./academyWorkspaceParts.jsx";
 
 /* ---------------------------------------------------------------- shared ---- */
@@ -169,47 +174,54 @@ function OrderNote({ order, what }) {
   return <span className="ac-ordernote">Drag <span aria-hidden="true">≡</span> to reorder {what}. Learners see the new order straight away.</span>;
 }
 
-/* Leaving the course workspace while an edit is still waiting to save: a link
-   or breadcrumb saves it NOW, then continues (no prompt); Back continues and
-   the draft store saves on unmount (it always did). When the edit CAN'T be
-   saved (offline, conflict, error) — where it used to be lost silently — ask
-   before discarding. Moving between items of this course (?item=) and the
-   new → id hand-over never block. (Closing the tab is covered by beforeunload
-   in useCourseDraft.) */
-const UNSAVED = ["pending", "saving", "error", "conflict", "offline"];
+/* Leaving an editor while an edit isn't safely saved (src/academyLeaveGuard.js): EVERY way
+   out is held — a link, a breadcrumb, Back or Forward. A pending edit is saved right away
+   and the navigation then continues; a running save is waited for; an edit that CAN'T be
+   saved (offline, conflict, error) asks before discarding. The held navigation is completed
+   with blocker.proceed(), which replays it exactly: Back/Forward by their real distance, a
+   link with its query, hash and state. While held, a visible note offers "Stay here".
+   Moving between items of this course (?item=) and the new → id hand-over never block.
+   (Closing the tab is covered by beforeunload in the draft stores.) */
+const UNSAVED = UNSAVED_STATES;
 export function useWorkspaceLeaveGuard(cid, save, store, { isHere = null, what = "course" } = {}) {
-  const navigate = useNavigate();
-  const unsaved = UNSAVED.includes(save.state);
-  const pending = useRef(null);
-  const leaving = useRef(false);
-  const blocker = useBlocker(useCallback(({ nextLocation, historyAction }) => {
+  const location = useLocation();
+  const released = useRef(false);                          // deliberate exit (release())
+  const decided = useRef(false);                           // "Leave without saving" chosen
+  useEffect(() => { decided.current = false; }, [location.key]);   // still mounted after a move: guard again
+  const blocker = useBlocker(useCallback(({ nextLocation }) => {
     const p = nextLocation.pathname;
     const here = isHere ? isHere(p) : (p === `/learn/manage/course/${cid}` || p === "/learn/manage/course/new");
-    // A pending save never blocks Back (the draft store saves on unmount, and a
-    // Back can't be replayed exactly); links/breadcrumbs save first, then go.
-    // A save that CAN'T happen (offline/conflict/error) always asks.
-    const cantSave = ["error", "conflict", "offline"].includes(save.state);
-    const block = unsaved && !here && !leaving.current && (cantSave || historyAction !== "POP");
-    if (block) pending.current = { action: historyAction, to: nextLocation };
-    return block;
-  }, [unsaved, cid, save.state, isHere]));
+    return shouldHoldLeave({ saveState: save.state, here, released: released.current || decided.current });
+  }, [cid, save.state, isHere]));
+  const blockerRef = useRef(blocker); blockerRef.current = blocker;
   const [ask, setAsk] = useState(false);
-  const go = useCallback(() => {
-    const p = pending.current; pending.current = null; setAsk(false);
-    leaving.current = true;
-    if (blocker.state === "blocked") blocker.reset();
-    if (!p) { leaving.current = false; return; }
-    if (p.action === "POP") navigate(-1);
-    else navigate({ pathname: p.to.pathname, search: p.to.search }, { replace: p.action === "REPLACE" });
-  }, [blocker, navigate]);
+  const flushedFor = useRef(null);                         // one save per held navigation + pending cycle
   useEffect(() => {
-    if (blocker.state !== "blocked") return;
-    if (save.state === "pending") { store.flushNow(); return; }       // save right away…
-    if (save.state === "saving") return;                               // …wait for it…
-    if (!UNSAVED.includes(save.state)) { go(); return; }              // …saved: carry on
-    setAsk(true);                                                      // can't save: ask
-  }, [blocker.state, save.state]); // eslint-disable-line react-hooks/exhaustive-deps
-  const stay = () => { pending.current = null; setAsk(false); if (blocker.state === "blocked") blocker.reset(); };
+    if (blocker.state !== "blocked") { flushedFor.current = null; setAsk(false); return; }
+    const step = heldStep(save.state);
+    if (step === "flush") {
+      const key = blocker.location?.key || "held";
+      if (flushedFor.current !== key) {
+        flushedFor.current = key;
+        // A store's save may reject (the guide store does): its state shows the outcome.
+        Promise.resolve().then(() => store.flushNow()).catch(() => {});
+      }
+      return;
+    }
+    if (step === "wait") { flushedFor.current = null; return; }   // edits typed meanwhile flush again
+    if (step === "proceed") { blocker.proceed(); return; }        // saved: carry on, exactly as asked
+    setAsk(true);                                                  // can't save: ask
+  }, [blocker.state, blocker.location, save.state]); // eslint-disable-line react-hooks/exhaustive-deps
+  const go = useCallback(() => {
+    decided.current = true; setAsk(false);
+    if (blockerRef.current.state === "blocked") blockerRef.current.proceed();
+  }, []);
+  // ConfirmDialog calls onClose right after onConfirm: after a decision there's nothing to undo.
+  const stay = useCallback(() => {
+    if (decided.current) return;
+    setAsk(false);
+    if (blockerRef.current.state === "blocked") blockerRef.current.reset();
+  }, []);
   const why = save.state === "offline" ? "You're offline, so your latest edits are only in this tab. Stay and they'll save when you reconnect."
     : save.state === "conflict" ? `Someone else saved this ${what} while you were editing, so your latest edits weren't saved.`
     : `Your latest edits couldn't be saved${saveErrorText(save.message) ? ` (${saveErrorText(save.message)})` : ""}.`;
@@ -218,9 +230,16 @@ export function useWorkspaceLeaveGuard(cid, save, store, { isHere = null, what =
       body={`${why} If you leave now, they'll be lost.`}
       cancelLabel="Keep editing" confirmLabel="Leave without saving" onConfirm={go} onClose={stay} />
   ) : null;
+  const waiting = blocker.state === "blocked" && !ask;
+  const status = waiting ? (
+    <div className="ac-wsnote ac-note-info" role="status"><ArrowPathIcon className="hi hi-sm ac-spin" aria-hidden="true" />
+      <span>Saving your changes before leaving…</span>
+      <span className="ac-wsnoteacts"><button type="button" className="sb-btn ghost compact" onClick={stay}>Stay here</button></span>
+    </div>
+  ) : null;
   // after a deliberate exit (e.g. the record was deleted) nothing is left to save
-  const release = useCallback(() => { leaving.current = true; }, []);
-  return { leaving: blocker.state === "blocked" && !ask, dialog, release };
+  const release = useCallback(() => { released.current = true; }, []);
+  return { leaving: waiting, dialog, status, release };
 }
 
 /* ================================================================ router ==== */
@@ -277,6 +296,22 @@ function WorkspaceHome({ me, R }) {
   const undo = useUndo();
   const pending = usePendingCleanup(admin);
   const [retrying, setRetrying] = useState(null);
+  const [retryNote, setRetryNote] = useState(null);   // { id, text } — the last retry's outcome
+  const retryCleanup = async (id, e) => {
+    setRetrying(id); setRetryNote(null);
+    try {
+      requireOnline();
+      const r = await deleteCourseHard(me, id, e);
+      if (!r.pendingCleared) {
+        setRetryNote({ id, text: r.unverifiedImages?.length
+          ? "Couldn't confirm that some images are unused, so they were kept for now. Try again later."
+          : "Some clean-up still couldn't be finished. Try again later." });
+      }
+    } catch (err) {
+      setRetryNote({ id, text: `Couldn't retry the clean-up${err?.message ? `: ${err.message.replace(/\.$/, "")}` : ""}.` });
+    }
+    setRetrying(null);
+  };
   const observed = useMemo(() => tax.categories.map((c) => c.id), [tax.categories]);
   const observedRef = useRef(observed); observedRef.current = observed;
   const order = useReorder(observed, (ids) => reorderCategories(me, ids));
@@ -301,7 +336,8 @@ function WorkspaceHome({ me, R }) {
       {pendingList.length > 0 && (
         <div className="ac-blockers" role="status"><b>Unfinished clean-up after deleting {pendingList.length === 1 ? "a course" : `${pendingList.length} courses`}.</b>
           <ul>{pendingList.map(([id, e]) => <li key={id}><ExclamationTriangleIcon className="hi hi-sm" aria-hidden="true" />{e.title || "Deleted course"}
-            <BusyButton className="sb-btn quiet compact" busy={retrying === id} onClick={async () => { setRetrying(id); try { await deleteCourseHard(me, id, e); } catch {} setRetrying(null); }}>Retry clean-up</BusyButton></li>)}</ul></div>
+            <BusyButton className="sb-btn quiet compact" busy={retrying === id} onClick={() => retryCleanup(id, e)}>Retry clean-up</BusyButton>
+            {retryNote?.id === id && <span className="ac-fielderr" role="alert">{retryNote.text}</span>}</li>)}</ul></div>
       )}
       {setupDone && !tax.bootstrap && <p className="ac-done" role="status"><CheckCircleIcon className="hi hi-sm" aria-hidden="true" />{setupDone}</p>}
       {tax.error ? <CategoryReadError />
@@ -337,7 +373,7 @@ function WorkspaceHome({ me, R }) {
 }
 
 /* ====================================================== category workspace === */
-function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
+export function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
   const [routeId] = useState(routeIdProp);               // "new" stays "new" for this screen's life
   const admin = isAcademyAdmin(me);
   const tax = useTaxonomy();
@@ -354,43 +390,118 @@ function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
   const creating = useRef(null);
   const fRef = useRef(f); fRef.current = f;
   const idRef = useRef(routeId === "new" ? null : routeId);         // the id as soon as it exists (the leave guard reads it synchronously)
+  // AC-02: the record's text the form was last reconciled with. A save writes only the
+  // fields changed against it, and a field someone else changed meanwhile is a conflict.
+  const baseRef = useRef(null);
+  const recRef = useRef(rec); recRef.current = rec;
+  // The fields the save now running submitted (null when none runs): see adoptRemote.
+  const inflightRef = useRef(null);
   const online = useOnline();
   useEffect(() => {
     if (f) return;
     if (routeId === "new") setF({ name: "", description: "", short: "" });
-    else if (rec) setF({ name: rec.name || "", description: rec.description || "", short: rec.short || "" });
+    else if (rec) { baseRef.current = categoryTextOf(rec); setF(categoryTextOf(rec)); }
   }, [rec, routeId, f]);
+  // Another admin's newer text: fields this admin hasn't touched follow it; fields being
+  // edited keep this admin's text (a save then reports the conflict instead of hiding it).
+  // While a save runs, the fields it submitted are left alone (the record may already show
+  // that save's own value); persistOnce reconsiders them when the save returns.
+  const adoptRemote = useCallback((opts) => {
+    const r0 = recRef.current;
+    if (!r0 || !baseRef.current || !fRef.current) return;
+    const r = reconcileCategoryForm(baseRef.current, fRef.current, r0, opts);
+    if (!r) return;
+    const adopted = Object.keys(r.base).filter((k) => r.base[k] !== baseRef.current[k]);
+    const patch = Object.fromEntries(adopted.map((k) => [k, r.form[k]]));
+    baseRef.current = r.base; fRef.current = { ...fRef.current, ...patch };
+    setF((x) => ({ ...x, ...patch }));
+  }, []);
+  useEffect(() => {
+    const busy = inflightRef.current;
+    adoptRemote(busy ? { fields: CATEGORY_TEXT_FIELDS.filter((k) => !busy.includes(k)) } : undefined);
+  }, [rec]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Create the record (private, hidden) once — on a name, a cover, or "Add course".
+  // Reads the id from the ref (not this render's state): a save timer scheduled before the
+  // create finished must find the new id, never create a second category.
   const ensure = useCallback(async () => {
-    if (id) return id;
+    if (idRef.current) return idRef.current;
     if (creating.current) return creating.current;
     const name = (fRef.current?.name || "").trim();
     const newId = newCategoryId(name || "category");
-    creating.current = createCategoryDraft(me, newId, { name: name || "Untitled category", description: fRef.current?.description || "", short: fRef.current?.short || "", order: tax.categories.length }, tax.hidden)
-      .then(() => { idRef.current = newId; onCreated?.(newId); setId(newId); R.replace(learnManagePath({ view: "category", id: newId })); return newId; })
+    const created = { name: name || "Untitled category", description: fRef.current?.description || "", short: fRef.current?.short || "" };
+    creating.current = createCategoryDraft(me, newId, { ...created, order: tax.categories.length })
+      .then(() => {
+        // the new record holds exactly this text: later saves are planned against it
+        baseRef.current = Object.fromEntries(CATEGORY_TEXT_FIELDS.map((k) => [k, storedCategoryText(k, created[k])]));
+        idRef.current = newId; onCreated?.(newId); setId(newId); R.replace(learnManagePath({ view: "category", id: newId })); return newId;
+      })
       .finally(() => { creating.current = null; });
     return creating.current;
-  }, [id, me, tax.categories.length, tax.hidden, R]);
+  }, [me, tax.categories.length, R]);
 
-  const persist = useCallback(async () => {
+  const persistOnce = useCallback(async () => {
     const cur = fRef.current; if (!cur) return;
-    if (!id && !cur.name.trim()) { setSave({ state: "idle" }); return; }       // nothing to keep yet
+    if (!idRef.current && !cur.name.trim()) { setSave({ state: "idle" }); return; }       // nothing to keep yet
     setSave({ state: "saving" });
+    let submitted = [];
+    // the save is over: reconsider the fields it held back from the listener
+    const settle = (opts) => { if (!inflightRef.current) return; inflightRef.current = null; adoptRemote({ fields: submitted, ...opts }); };
     try {
       const cid = await ensure();
-      await updateCategory(me, cid, { name: cur.name.trim() || "Untitled category", description: cur.description, short: cur.short.trim() });
-      setSave({ state: "saved" });
-    } catch (e) { setSave({ state: "error", message: e?.message || "Couldn't save." }); }
-  }, [ensure, id, me]);
-  const set = (patch) => { setF((x) => ({ ...x, ...patch })); setSave({ state: "pending" }); clearTimeout(timer.current); timer.current = setTimeout(() => { timer.current = 0; persist(); }, 700); };
+      // Snapshot what this save is planned from and what it submits BEFORE awaiting it:
+      // meanwhile the listener can reconcile other fields and the admin can keep typing.
+      const base0 = { ...baseRef.current }, sent = { ...fRef.current };
+      submitted = changedCategoryFields(base0, sent);
+      inflightRef.current = submitted;
+      const res = await saveCategoryText(me, cid, { base: base0, values: sent });
+      if (res.ok) {
+        baseRef.current = baselineAfterSubmittedSave(baseRef.current, base0, sent);
+        // a newer value someone else wrote to a submitted field during the save; the
+        // record still showing the pre-save value is the listener not having caught up
+        settle({ stale: Object.fromEntries(submitted.map((k) => [k, base0[k]])) });
+        // "Saved" only when nothing typed meanwhile is still unsaved (its timer or a
+        // queued save carries it)
+        const unsaved = timer.current || changedCategoryFields(baseRef.current, fRef.current).length;
+        setSave(unsaved ? { state: "pending" } : { state: "saved" });
+      } else if (res.reason === "conflict") {
+        settle({ fields: submitted.filter((k) => !res.conflicts.some((c) => c.key === k)) });
+        setSave({ state: "conflict", conflicts: res.conflicts });                        // nothing written; the text stays
+      } else {
+        settle();
+        setSave({ state: "error", message: "this category no longer exists. It may have been deleted" });
+      }
+    } catch (e) {
+      settle();
+      // in words, never a raw server error; a save that failed for lack of a connection retries on reconnect
+      setSave({ state: "error", message: saveErrorText(e?.message), retryOnline: e?.code === "unavailable" });
+    }
+  }, [ensure, me, adoptRemote]);
+  // One save at a time: a second save planned while the first is still running would see
+  // the first one's write as "someone else's" change.
+  const saving = useRef(Promise.resolve());
+  const persist = useCallback(() => {
+    const run = saving.current.then(() => persistOnce());
+    saving.current = run.catch(() => {});
+    return run;
+  }, [persistOnce]);
+  // Use theirs / Keep mine and save, after a conflict (academyCategoryEdit.js).
+  const resolveConflict = (choice) => {
+    if (save.state !== "conflict") return;
+    const r = resolveCategoryConflict(baseRef.current, fRef.current, save.conflicts, choice);
+    baseRef.current = r.base; fRef.current = r.form; setF(r.form);
+    if (changedCategoryFields(r.base, r.form).length) persist(); else setSave({ state: "saved" });
+  };
+  useEffect(() => { if (online && save.state === "error" && save.retryOnline) persist(); }, [online]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The timer runs the LATEST persist (never one captured before the category existed).
+  const set = (patch) => { setF((x) => ({ ...x, ...patch })); setSave({ state: "pending" }); clearTimeout(timer.current); timer.current = setTimeout(() => { timer.current = 0; persistRef.current(); }, 700); };
   const persistRef = useRef(persist); persistRef.current = persist;
   // leaving with an edit still waiting for its save delay saves it (never dropped)
   useEffect(() => () => { if (timer.current) { clearTimeout(timer.current); timer.current = 0; persistRef.current(); } }, []);
   const flushNow = useCallback(() => { clearTimeout(timer.current); timer.current = 0; return persist(); }, [persist]);
   // closing the tab / leaving the page entirely with unsaved category edits: the browser warns
   useEffect(() => {
-    const h = (e) => { if (["pending", "saving", "error"].includes(save.state)) { e.preventDefault(); e.returnValue = ""; } };
+    const h = (e) => { if (["pending", "saving", "error", "conflict"].includes(save.state)) { e.preventDefault(); e.returnValue = ""; } };
     window.addEventListener("beforeunload", h);
     return () => window.removeEventListener("beforeunload", h);
   }, [save.state]);
@@ -424,14 +535,15 @@ function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
   };
   const addGuide = async () => {
     try { const cid = id || await ensure(); R.navigate(learnManagePath({ view: "guide", id: "new", category: cid })); }
-    catch (e) { setSave({ state: "error", message: e?.message || "Couldn't create the category." }); }
+    catch (e) { setSave({ state: "error", message: saveErrorText(e?.message) }); }
   };
   const addCourse = async () => {
     try { const cid = id || await ensure(); R.navigate(learnManagePath({ view: "course", category: cid })); }
-    catch (e) { setSave({ state: "error", message: e?.message || "Couldn't create the category." }); }
+    catch (e) { setSave({ state: "error", message: saveErrorText(e?.message) }); }
   };
 
   if (routeId !== "new" && tax.loaded && !rec && !cat) return <div className="sb-page"><Crumbs R={R} items={[{ label: "Academy", to: "/learn/manage" }, { label: "Not found" }]} /><div className="sb-empty"><p>This category doesn't exist any more. It may have been deleted.</p><AppLink className="sb-btn compact" to="/learn/manage" navigate={R.navigate}>Go to Academy management</AppLink></div></div>;
+  if (routeId !== "new" && tax.error) return <div className="sb-page"><Crumbs R={R} items={[{ label: "Academy", to: "/learn/manage" }, { label: "Category" }]} /><CategoryReadError /></div>;
   if (!f || (routeId !== "new" && !tax.loaded)) return <div className="sb-page"><Skeleton lines={6} /></div>;
   const hidden = id ? (rec?.hidden === true || tax.hidden.includes(id)) : true;
   const label = (f.name || "").trim() || (routeId === "new" ? "New category" : cat?.label || "Category");
@@ -450,7 +562,7 @@ function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
         <div className="ac-wstitle">
           {admin && <h1 className="ac-h1 ac-wsh1">{label}</h1>}
           <span className={"ac-pill " + (hidden ? "warn" : "ok")}>{hidden ? (id ? "Hidden from learners" : "New. Hidden from learners until you show it") : "Visible to learners"}</span>
-          {admin && <span className="ac-wssave"><CatSaveStatus save={save} onRetry={persist} live={!hidden} /></span>}
+          {admin && <span className="ac-wssave"><CatSaveStatus save={save} onRetry={persist} onResolve={resolveConflict} live={!hidden} /></span>}
         </div>
         <div className="ac-actions ac-wsbaractions">
           {(() => {
@@ -561,18 +673,32 @@ function CategoryWorkspace({ me, id: routeIdProp, R, onCreated }) {
       {undo.node}
       {confirm === "hide" && <ConfirmDialog title={`Hide “${label}”?`} tone="warning" danger={false} confirmLabel="Hide category"
         body="Learners will no longer see this category or anything in it, including published courses. Each course keeps its own state, so making the category visible again restores what was published."
-        onConfirm={() => { requireOnline(); return setCategoryHidden(me, id, true, tax.hidden); }} onClose={() => setConfirm(null)} />}
+        onConfirm={() => { requireOnline(); return setCategoryHidden(me, id, true); }} onClose={() => setConfirm(null)} />}
       {confirm === "restore" && <ShowCategoryDialog me={me} catId={id} label={label} mode="show" R={R} onClose={() => setConfirm(null)} />}
       {confirm === "publishmany" && <ShowCategoryDialog me={me} catId={id} label={label} mode="publish" R={R} onClose={() => setConfirm(null)} />}
       {confirm === "delete" && <CategoryDeleteDialog me={me} catId={id} label={label} categories={tax.categories} R={R}
         onClose={() => { setConfirm(null); requestAnimationFrame(() => document.querySelector('[aria-label="More category actions"]')?.focus()); }}
         onDone={(flash) => { leaveGuard.release(); R.navigate("/learn/manage", { replace: true, state: { flash } }); }} />}
       {leaveGuard.dialog}
+      {leaveGuard.status}
     </div>
   );
 }
-function CatSaveStatus({ save, onRetry, live }) {
+function CatSaveStatus({ save, onRetry, onResolve, live }) {
   const online = useOnline();
+  if (save.state === "conflict") {
+    const cs = save.conflicts || [];
+    const what = cs.map((c) => CATEGORY_FIELD_LABELS[c.key] || c.key);
+    const list = what.length > 1 ? `${what.slice(0, -1).join(", ")} and ${what[what.length - 1]}` : what[0];
+    return (
+      <span className="ac-savestate err" role="alert"><ExclamationTriangleIcon className="hi hi-xs" aria-hidden="true" />
+        Someone else changed the {list} while you were editing, so nothing was saved. Your text is still here.
+        {cs.map((c) => <span key={c.key} className="ac-cardsub"> Their {CATEGORY_FIELD_LABELS[c.key] || c.key}: “{String(c.theirs || "").slice(0, 80) || "(empty)"}”.</span>)}
+        {" "}<button type="button" className="ac-link" onClick={() => onResolve("theirs")}>Use theirs</button>
+        {" · "}<button type="button" className="ac-link" onClick={() => onResolve("mine")}>Keep mine and save</button>
+      </span>
+    );
+  }
   if (save.state === "pending") return <span className="ac-savestate muted">Unsaved changes…</span>;
   if ((save.state === "saving" || save.state === "pending") && !online) return <span className="ac-savestate warn" role="status"><ExclamationTriangleIcon className="hi hi-xs" aria-hidden="true" />You're offline, so this isn't saved yet. Keep this tab open until you reconnect.</span>;
   if (save.state === "saving") return <span className="ac-savestate muted" role="status"><ArrowPathIcon className="hi hi-xs ac-spin" aria-hidden="true" />Saving…</span>;
@@ -627,7 +753,7 @@ const FOCUS_TARGETS = {
   title: () => ["#cd-title"], category: () => ["#cd-cat"],
 };
 function fixTargets(i, cid) {
-  if (i.item === "details") return ({ title: ["#cd-title"], category: ["#cd-cat"], level: ["#cd-level"], cover: [`#ac-img-cover-${cid}`], outline: [".ac-outadd .ac-addbtn", ".ac-outadd button"] })[i.field] || [];
+  if (i.item === "details") return ({ title: ["#cd-title"], category: ["#cd-cat"], level: ["#cd-level"], cover: [`#ac-img-cover-${cid}`], previewVideo: ["#cd-prev"], outline: [".ac-outadd .ac-addbtn", ".ac-outadd button"] })[i.field] || [];
   const lid = i.item;
   if (i.field === "title") return [`#ls-title-${lid}`];
   if (i.field === "video") return [`#ls-url-${lid}`];
@@ -694,7 +820,7 @@ export function backDestination({ cid, item, liveCourse, liveLessons = [], categ
   return { label: "Back to Academy", to: "/learn", note };
 }
 
-function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "", pathCtx = "", R, onCreated }) {
+export function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "", pathCtx = "", R, onCreated }) {
   const [routeId] = useState(routeIdProp);               // "new" stays "new" for this screen's life
   const admin = isAcademyAdmin(me);
   const narrow = useMediaQuery("(max-width: 899px)");
@@ -723,6 +849,7 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
   const [dialog, setDialog] = useState(null);             // { kind: "move"|"movesection"|"bulk"|"keepmine", ... }
   const [focusSection, setFocusSection] = useState(null);  // a just-added section: its name field takes focus
   const [publish, setPublish] = useState({ state: "idle" });
+  const [refresh, setRefresh] = useState(null);             // { state:"error"|"busy" } — post-publish refresh failed
   const outlineScroll = useRef(0);
   const autoTitles = useRef({});                          // lesson id → last auto-filled title
   const rootRef = useRef(null), barRef = useRef(null);
@@ -730,6 +857,15 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
   // publish readiness: errors show per field only once touched or after a publish attempt
   const [attempted, setAttempted] = useState(false);
   const [touched, setTouched] = useState(() => new Set());
+  // fields showing text that isn't stored yet (useUnresolvedInput): "item|field" → issue
+  const [inputIssues, setInputIssues] = useState({});
+  const reportInput = useCallback((it, field, issue) => setInputIssues((m) => {
+    const k = `${it}|${field}`;
+    if (issue) return { ...m, [k]: issue };
+    if (!(k in m)) return m;
+    const { [k]: _gone, ...rest } = m;
+    return rest;
+  }), []);
   const [readyOpen, setReadyOpen] = useState(false);
   const [focusReq, setFocusReq] = useState(() => (focus && FOCUS_TARGETS[focus] ? { sel: FOCUS_TARGETS[focus](cid), n: 1 } : null));
   const uploading = useUploadsInFlight();
@@ -741,6 +877,7 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
     const go = () => {
       const el = focusReq.sel.map((q) => document.querySelector(q)).find(Boolean);
       if (el) {
+        revealField(el);   // a collapsed "Additional details" section opens first
         // centre the CONTROL (a hidden file input → its picker), then keep it clear of
         // a fixed bottom bar (the mobile tab bar); the sticky header is handled by scroll-padding
         // Scroll ONLY the app's content pane (scrollIntoView would also scroll the
@@ -792,7 +929,11 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
   const issueLessons = new Set(prereqIssues.map((i) => i.lessonId));
   const orderIssues = prereqIssues.filter((i) => i.kind === "order");
   const runtime = courseRuntime(ordered);
-  const issues = publishIssues(course, ordered, tax.bootstrap ? null : tax.records.map((r) => r.id));
+  // an unresolved link box replaces the stored-data issue for the same field
+  const issues = [
+    ...publishIssues(course, ordered, tax.bootstrap ? null : tax.records.map((r) => r.id)).filter((i) => !inputIssues[`${i.item}|${i.field}`]),
+    ...Object.values(inputIssues).filter((i) => i.item === "details" || lessons[i.item]),
+  ];
   const catHidden = !!cat && !!cat.hidden;
   const liveCat = liveCourse ? categoryIn(tax.categories, liveCourse.category) : null;
   const liveHidden = liveStatus === "published" && !!liveCat && !!liveCat.hidden;
@@ -804,10 +945,21 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
      model (store.getModel), never from this render's copy — so a rename that was
      just committed (a name field's blur fires before the next click) can't be
      overwritten by an immediate add / remove / move. Undo is one-use. */
-  const changeOutline = (after, label, message) => recordMove({
-    before: currentModules(), after, label, message, same: sameData, undo,
-    save: (m) => store.setModules(m), current: currentModules,
-  });
+  // Outline limits (academyCapacity.js): a change that would put a section over its
+  // lesson limit, or the course over its section limit, is refused with a message and
+  // the outline stays as it was. Returns whether the change was made.
+  const refuseOverCapacity = (after) => {
+    const r = capacityRefusal(currentModules(), after);
+    if (r) undo.notify(r.message, { error: true });
+    return !!r;
+  };
+  const changeOutline = (after, label, message) => {
+    if (refuseOverCapacity(after)) return Promise.resolve(false);
+    return recordMove({
+      before: currentModules(), after, label, message, same: sameData, undo,
+      save: (m) => store.setModules(m), current: currentModules,
+    });
+  };
   const groupName = (mods, group) => { const m = mods.find((x) => x.id === group); return m && isNamedSection(m) ? `“${m.title.trim()}”` : ungroupedLabel(mods, group); };
   const onOutlineMove = (rowId, slot) => {
     const cur = currentModules();
@@ -832,6 +984,7 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
     if (kind === "bulk") { setDialog({ kind: "bulk", ...where }); return; }
     const lid = newLessonId();
     const next = placeNew(currentModules(), lid, where);
+    if (refuseOverCapacity(next)) return;
     store.addLesson(lid, emptyLesson(kind, next.find((m) => (m.lessonIds || []).includes(lid))?.id || ""), next);
     select(lid);
   };
@@ -839,12 +992,22 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
     let mods = currentModules(); const ids = [];
     let afterId = where.afterId || null;
     for (const c of cands) {
-      const lid = newLessonId(); ids.push(lid);
-      mods = afterId ? insertLesson(mods, lid, { afterId }) : placeNew(mods, lid, { group: where.group });
+      const lid = newLessonId();
+      const next = afterId ? insertLesson(mods, lid, { afterId }) : placeNew(mods, lid, { group: where.group });
+      if (refuseOverCapacity(next)) break;                  // the rest stay in the dialog's list
+      mods = next; ids.push(lid);
       afterId = lid;
       store.addLesson(lid, { ...emptyLesson("video", mods.find((m) => m.lessonIds.includes(lid)).id), title: c.meta?.title || "", video: videoRecord(c.parsed), videoMeta: c.meta ? { ...c.meta, id: c.parsed.id } : null }, mods);
     }
     if (ids[0]) select(ids[0]);
+    return ids;
+  };
+  // how many more lessons the section a bulk add lands in can take
+  const bulkRoom = (where) => {
+    const probe = "__probe";
+    const mods = placeNew(currentModules(), probe, { afterId: where.afterId || null, group: where.group ?? null });
+    const host = mods.find((m) => (m.lessonIds || []).includes(probe));
+    return host ? Math.max(0, SECTION_LESSON_MAX - (host.lessonIds.length - 1)) : SECTION_LESSON_MAX;
   };
   /* Sections: add (named, ready to rename), rename, move a lesson between groups, remove. */
   const addSectionNow = () => {
@@ -925,27 +1088,43 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
   const doPublish = async ({ showCategory = false } = {}) => {
     if (publishing.current) return;                       // double clicks / repeated Enter
     publishing.current = true;
-    setPublish({ state: "busy" });
+    setPublish({ state: "busy" }); setRefresh(null);
     try {
-      requireOnline();
-      // uploads first (a cover still uploading isn't "missing"), then any pending edits
-      if (uploadsInFlight()) { setPublish({ state: "busy", waiting: "upload" }); await waitForUploads(); setPublish({ state: "busy" }); }
-      const rev = await store.settle({ force: true });
-      const res = await store.runPublish(() => publishCourseDraft(me, cid, rev, { showCategory }));
-      setPublish({ state: "done", first: res.firstPublish, already: !!res.already, categoryShown: !!res.categoryShown, leftovers: res.leftovers });
-      setAttempted(false);
-      await store.refreshLive();
-    } catch (e) {
-      if (e?.code === "conflict") store.reloadFromServer();
+      // Phases (src/academyPublishFlow.js): a failure AFTER the confirmed publish (the
+      // refresh) is never reported as "Not published", and retrying it never republishes.
+      const out = await runPublishPhases({
+        prepare: async () => {
+          requireOnline();
+          // uploads first (a cover still uploading isn't "missing"), then any pending edits
+          if (uploadsInFlight()) { setPublish({ state: "busy", waiting: "upload" }); await waitForUploads(); setPublish({ state: "busy" }); }
+          return store.settle({ force: true });
+        },
+        publish: (rev) => store.runPublish(() => publishCourseDraft(me, cid, rev, { showCategory })),
+        onPublished: (res) => { setPublish({ state: "done", first: res.firstPublish, already: !!res.already, categoryShown: !!res.categoryShown, leftovers: res.leftovers }); setAttempted(false); },
+        refresh: () => store.refreshLive(),
+      });
+      if (out.ok) { if (out.refreshError) setRefresh({ state: "error" }); return; }
+      const e = out.error;
+      // A conflict loads the other version only when nothing typed here is unsaved;
+      // otherwise everything stays as it is and the save bar asks (Load theirs / Keep mine).
+      const keptLocal = e?.code === "conflict" && store.hasUnsaved();
+      if (e?.code === "conflict") { if (keptLocal) store.markConflict(); else store.reloadFromServer(); }
       const kind = e?.code === "conflict" ? "conflict" : e?.code === "blocked" ? "blocked" : e?.code === "uploading" ? "uploading"
         : isOfflineError(e) ? "network" : (e?.code === "permission-denied" || /permission/i.test(e?.message || "")) ? "permission" : "error";
       if (kind === "blocked") { setAttempted(true); setReadyOpen(true); }
       setPublish({ state: "error", kind, blockers: e?.blockers, showCategory,
-        message: kind === "conflict" ? "Someone else changed this course just now. We've loaded their version. Check it, then publish again."
-          : kind === "network" ? "Couldn't connect, so nothing was published. Check your connection and try again. Trying again won't publish twice."
+        message: kind === "conflict" ? (keptLocal
+          ? "Someone else changed this course just now, so nothing was published. Your edits are still here: choose Load their version or Keep mine, then publish again."
+          : "Someone else changed this course just now. We've loaded their version. Check it, then publish again.")
+          : kind === "network" ? "The connection dropped, so we couldn't confirm the publish. Check your connection and try again — trying again won't publish twice."
           : kind === "permission" ? (showCategory ? "You don't have permission to show this category, so nothing was published." : "You don't have permission to publish this course.")
           : e?.message || "Couldn't publish." });
     } finally { publishing.current = false; }
+  };
+  // After a confirmed publish, only re-read the page's published side (never publish again).
+  const retryRefresh = async () => {
+    setRefresh({ state: "busy" });
+    try { await store.refreshLive(); setRefresh(null); } catch { setRefresh({ state: "error" }); }
   };
   const openPreview = async () => {
     try { await store.settle(); R.navigate(learnPreviewPath(cid, item && item !== "details" ? item : null, { path: pathCtx })); }
@@ -1003,6 +1182,12 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
           </div>
         );
       })()}
+      {refresh && (
+        <div className="ac-wsnote ac-note-info" role="status"><ArrowPathIcon className="hi hi-sm" aria-hidden="true" />
+          <span>Published. This page couldn't load the updated status{refresh.state === "busy" ? "…" : " — check your connection, then refresh it."}</span>
+          <span className="ac-wsnoteacts"><BusyButton className="sb-btn ghost compact" busy={refresh.state === "busy"} busyLabel="Refreshing…" actionLabel="Refresh status" onClick={retryRefresh}>Refresh status</BusyButton></span>
+        </div>
+      )}
       {publish.state !== "done" && liveHidden && (
         <div className="ac-wsnote ac-note-info" role="status"><EyeSlashIcon className="hi hi-sm" aria-hidden="true" />
           <span>Published, but its category “{liveCat.label}” is hidden, so learners can't see this course.{!admin && " An admin needs to show the category."}</span>
@@ -1012,7 +1197,7 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
       {publish.state === "error" && publish.kind !== "blocked" && (
         <div className={"ac-wsnote " + (publish.kind === "conflict" ? "ac-blockers" : "ac-note-err")} role="alert">
           {publish.kind === "network" ? <ArrowPathIcon className="hi hi-sm" aria-hidden="true" /> : publish.kind === "permission" ? <NoSymbolIcon className="hi hi-sm" aria-hidden="true" /> : <ExclamationTriangleIcon className="hi hi-sm" aria-hidden="true" />}
-          <span><b>Not published.</b> {publish.message}</span>
+          <span><b>{publish.kind === "network" ? "Not confirmed." : "Not published."}</b> {publish.message}</span>
           <span className="ac-wsnoteacts">
             {(publish.kind === "network" || publish.kind === "error" || publish.kind === "uploading") && <button type="button" className="sb-btn ghost compact" onClick={() => doPublish({ showCategory: publish.showCategory })}>Try again</button>}
             <button type="button" className="sb-btn quiet compact ac-wsnotedismiss" onClick={() => setPublish({ state: "idle" })}>Dismiss</button>
@@ -1122,7 +1307,7 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
     </aside>
   );
 
-  const pubCheck = { issues, attempted, touched };
+  const pubCheck = { issues, attempted, touched, reportInput };
   const markTouched = (e) => { const id = e.target && e.target.id; if (id && !touched.has(id)) setTouched((t) => new Set(t).add(id)); };
   const editor = (
     <main className="ac-wseditor" aria-label={selected ? `Edit ${lessonTitle(selected)}` : "Course details"} onBlurCapture={markTouched}>
@@ -1173,7 +1358,9 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
         return <RemoveSectionDialog section={sec} others={namedSections(cur).filter((m) => m.id !== sec.id)} lessonNames={(sec.lessonIds || []).map((id) => lessonTitle(lessons[id]))}
           onRemove={(dest) => { removeSection(sec.id, dest); setDialog(null); }} onClose={() => setDialog(null)} />;
       })()}
-      {dialog?.kind === "bulk" && <BulkVideoDialog existing={Object.values(lessons).map((l) => l.video?.id).filter(Boolean)} onAdd={(c) => { addVideos(c, { afterId: dialog.afterId, group: dialog.group }); setDialog(null); }} onClose={() => setDialog(null)} />}
+      {dialog?.kind === "bulk" && <BulkVideoDialog existing={Object.values(lessons).map((l) => bulkVideoKey(l.video)).filter(Boolean)} room={bulkRoom(dialog)}
+        onAdd={(c) => { const ids = addVideos(c, { afterId: dialog.afterId, group: dialog.group }); if (ids.length) setDialog((d) => (d && d.kind === "bulk" ? { ...d, afterId: ids[ids.length - 1] } : d)); return ids; }}
+        onClose={() => setDialog(null)} />}
       {dialog?.kind === "deps" && (() => {
         const target = lessons[dialog.id];
         const names = dialog.deps.map((id) => `“${lessonTitle(lessons[id])}”`);
@@ -1185,7 +1372,7 @@ function CourseWorkspace({ me, id: routeIdProp, categoryParam, item, focus = "",
         onPublish={(showCategory) => { setDialog(null); doPublish({ showCategory }); }} onClose={() => setDialog(null)} />}
       {dialog?.kind === "showcat" && <ShowCategoryDialog me={me} catId={dialog.catId} label={dialog.label} mode="show" R={R} onClose={() => setDialog(null)} />}
       {leaveGuard.dialog}
-      {leaveGuard.leaving && <div className="sb-vh" role="status">Saving your changes before leaving…</div>}
+      {leaveGuard.status}
       {dialog?.kind === "keepmine" && <ConfirmDialog title="Replace their changes with yours?" tone="warning" danger={false} confirmLabel="Replace with my version"
         body="Someone else saved this course while you were editing. Keeping your version overwrites the changes they made since you opened it. To keep both, load their version and redo your edits instead."
         onConfirm={async () => { await store.overwriteRemote(); }} onClose={() => setDialog(null)} />}
@@ -1657,6 +1844,13 @@ function CourseDetailsPane({ course, cid, store, tax, me }) {
   const err = usePublishErr("details");
   const [previewUrl, setPreviewUrl] = useState(course.previewVideo ? (videoFromRecord(course.previewVideo)?.url || "") : "");
   const pv = previewUrl.trim() ? parseVideoLink(previewUrl) : null;
+  useUnresolvedInput("details", "previewVideo", "Preview / trailer video", pv && !pv.ok ? UNRESOLVED_VIDEO_MESSAGE : null);
+  const setPreview = (v) => {
+    setPreviewUrl(v);
+    const s = videoInputState(v, course.previewVideo);
+    if (s.state === "empty") up({ previewVideo: null });
+    else if (s.state === "valid" && s.changed) up({ previewVideo: s.record });
+  };
   return (
     <div className="ac-pane">
       <h2 className="ac-h2">Course details</h2>
@@ -1675,7 +1869,7 @@ function CourseDetailsPane({ course, cid, store, tax, me }) {
           <details className="ac-details"><summary>Additional details</summary>
             <Field id="cd-req" label="Before starting (optional)" hint="One per line, for example gear, accounts or other courses."><textarea id="cd-req" rows={3} value={(course.requirements || []).join("\n")} onChange={(e) => up({ requirements: e.target.value.split("\n") })} /></Field>
             <Field id="cd-prev" label="Preview / trailer video (optional)" hint="Shown on the course page. The first lesson is never used as a trailer automatically.">
-              <input id="cd-prev" type="url" inputMode="url" value={previewUrl} placeholder="https://youtu.be/…" onChange={(e) => { setPreviewUrl(e.target.value); const p = e.target.value.trim() ? parseVideoLink(e.target.value) : null; if (!e.target.value.trim()) up({ previewVideo: null }); else if (p?.ok) up({ previewVideo: videoRecord(p) }); }} />
+              <input id="cd-prev" type="url" inputMode="url" value={previewUrl} placeholder="https://youtu.be/…" onChange={(e) => setPreview(e.target.value)} />
               {pv && !pv.ok && <div className="ac-err" role="alert">{pv.reason}</div>}
             </Field>
             <TopicsField id="cd-topics" value={course.topicIds || []} onChange={(v) => up({ topicIds: v })} legacy={course.topics || []} onLegacyChange={(v) => up({ topics: v })} category={course.category} />
@@ -1826,11 +2020,15 @@ function LessonPane({ lid, lesson, cid, store, autoTitles, onDelete, ordered = [
   const [url, setUrl] = useState(lesson.video ? (videoFromRecord(lesson.video)?.url || "") : "");
   const parsed = url.trim() ? parseVideoLink(url) : null;
   const meta = lesson.videoMeta;
+  const lessonName = (lesson.title || "").trim();
+  useUnresolvedInput(lid, "video", lessonName ? `“${lessonName}” video link` : "Video link", kind === "video" && parsed && !parsed.ok ? UNRESOLVED_VIDEO_MESSAGE : null);
+  // The box keeps what was typed; the stored record changes only for a valid link
+  // that is a different video (a changed Vimeo privacy hash counts) or a cleared box.
   const setVideoUrl = (v) => {
     setUrl(v);
-    const p = v.trim() ? parseVideoLink(v) : null;
-    if (!v.trim()) up({ video: null, videoMeta: null });
-    else if (p?.ok && (!lesson.video || lesson.video.id !== p.id || lesson.video.provider !== p.provider)) up({ video: videoRecord(p), videoMeta: null });
+    const s = videoInputState(v, lesson.video);
+    if (s.state === "empty") up({ video: null, videoMeta: null });
+    else if (s.state === "valid" && s.changed) up({ video: s.record, videoMeta: null });
   };
   // Use the provider's title only as a SUGGESTION: fill an empty title, or replace
   // a title we auto-filled earlier (never one the author typed).
@@ -1898,21 +2096,21 @@ function LessonPane({ lid, lesson, cid, store, autoTitles, onDelete, ordered = [
 }
 
 /* --------------------------------------------------- add multiple videos ---- */
-export function BulkVideoDialog({ existing = [], onAdd, onClose, fetcher = fetchVideoMetadata }) {
+/* `existing`: the course's videos as bulkVideoKey strings; `room`: how many more
+   lessons the target section can take. Nothing pasted is silently dropped
+   (academyBulkVideos.js): links past the batch limit stay in the box after the
+   batch is added, with the ones that need fixing. */
+export function BulkVideoDialog({ existing = [], room = SECTION_LESSON_MAX, onAdd, onClose, fetcher = fetchVideoMetadata }) {
   const [text, setText] = useState("");
   const [cands, setCands] = useState([]);
+  const [plan, setPlan] = useState(null);
+  const [note, setNote] = useState("");
   const run = useRef(0);
   const review = async () => {
     const mine = ++run.current;
-    const seen = new Set(existing.map(String));
-    const list = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 50).map((line, i) => {
-      const p = parseVideoLink(line);
-      if (!p.ok) return { key: "l" + i, line, status: "invalid", reason: p.reason };
-      const k = `${p.provider}:${p.id}`;
-      if (seen.has(p.id) || seen.has(k)) return { key: "l" + i, line, status: "duplicate", reason: "Already in this course or listed above." };
-      seen.add(p.id);
-      return { key: "l" + i, line, status: "valid", parsed: p, meta: null, loading: p.provider !== "gdrive" };
-    });
+    const p = planBulkVideos(text, { existing, room });
+    const list = p.rows.map((r) => (r.status === "valid" ? { ...r, meta: null, loading: r.parsed.provider !== "gdrive" } : r));
+    setPlan(p); setNote("");
     setCands(list);
     for (const c of list) {
       if (c.status !== "valid" || !c.loading) continue;
@@ -1922,17 +2120,35 @@ export function BulkVideoDialog({ existing = [], onAdd, onClose, fetcher = fetch
     }
   };
   const valid = cands.filter((c) => c.status === "valid");
+  const reviewing = !!plan;
+  // Add this batch; if lines are left (past the limit, or needing a fix), go back
+  // to the box with just those — otherwise close.
+  // onAdd returns the ids it added; any it couldn't add (the section filled up
+  // meanwhile) go back in the box too, in pasted order.
+  const add = () => {
+    const res = onAdd(valid);
+    const n = Array.isArray(res) ? res.length : valid.length;
+    const left = leftoverLines(plan, valid.slice(n));
+    if (!left.length) { onClose(); return; }
+    run.current++;
+    setText(left.join("\n")); setCands([]); setPlan(null);
+    setNote(`Added ${n} video${n === 1 ? "" : "s"}. ${left.length} link${left.length === 1 ? " is" : "s are"} left below: review them to add the next batch, or fix the ones that aren't supported links.`);
+  };
   return (
     <SmallDialog title="Add multiple videos" onClose={onClose} actions={<>
-      <button type="button" className="sb-btn quiet compact" onClick={onClose}>Cancel</button>
-      {cands.length === 0 ? <button type="button" className="sb-btn compact" disabled={!text.trim()} onClick={review}>Review links</button>
-        : <button type="button" className="sb-btn compact" disabled={!valid.length} onClick={() => onAdd(valid)}>Add {valid.length} video{valid.length === 1 ? "" : "s"}</button>}</>}>
-      {cands.length === 0 ? (
-        <Field id="bulk-text" label="Video links, one per line" hint="YouTube, Vimeo or Google Drive. Playlists aren't imported.">
-          <textarea id="bulk-text" rows={8} value={text} onChange={(e) => setText(e.target.value)} autoFocus placeholder={"https://youtu.be/…\nhttps://vimeo.com/…"} />
-        </Field>
+      <button type="button" className="sb-btn quiet compact" onClick={onClose}>{note ? "Done" : "Cancel"}</button>
+      {!reviewing ? <button type="button" className="sb-btn compact" disabled={!text.trim()} onClick={review}>Review links</button>
+        : <button type="button" className="sb-btn compact" disabled={!valid.length} onClick={add}>Add {valid.length} video{valid.length === 1 ? "" : "s"}</button>}</>}>
+      {!reviewing ? (
+        <>
+          {note && <p className="ac-hint" role="status">{note}</p>}
+          <Field id="bulk-text" label="Video links, one per line" hint={`YouTube, Vimeo or Google Drive. Up to ${BULK_VIDEO_MAX} videos at a time; playlists aren't imported.`}>
+            <textarea id="bulk-text" rows={8} value={text} onChange={(e) => setText(e.target.value)} autoFocus placeholder={"https://youtu.be/…\nhttps://vimeo.com/…"} />
+          </Field>
+        </>
       ) : (
         <>
+          <p className="ac-hint" role="status" data-testid="bulk-summary">{bulkSummary(plan)}</p>
           <SortableList className="ac-bulklist" items={cands.map((c) => ({ ...c, id: c.key }))} getLabel={(c) => c.meta?.title || c.line} canDrag={(c) => c.status === "valid"}
             onMove={(key, to) => { const ids = moveId(cands.map((c) => c.key), key, to); setCands(ids.map((k) => cands.find((c) => c.key === k))); }}
             renderItem={(c, { handle }) => (
@@ -1943,7 +2159,7 @@ export function BulkVideoDialog({ existing = [], onAdd, onClose, fetcher = fetch
                 <button type="button" className="ac-iconbtn" aria-label={`Remove ${c.meta?.title || c.line}`} onClick={() => setCands((xs) => xs.filter((x) => x.key !== c.key))}><TrashIcon className="hi hi-xs" aria-hidden="true" /></button>
               </div>
             )} />
-          <button type="button" className="ac-link" onClick={() => setCands([])}>Edit the list</button>
+          <button type="button" className="ac-link" onClick={() => { run.current++; setCands([]); setPlan(null); }}>Edit the list</button>
         </>
       )}
     </SmallDialog>

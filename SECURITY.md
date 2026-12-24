@@ -94,14 +94,16 @@ Update this file in the same change as any security-relevant behavior change.
 **Verified safeguards**
 - Firebase Auth (email/password, Google). The registration rule (`match /users/{uid}`, `allow create`) requires `role: 'member'`, `status: 'pending'`, and `qa`, `captions`, `lead` and `academyEditor` false.
 - `isApproved()` = profile exists, `disabled != true`, and `status == 'approved'` or admin.
-- After registration, members self-edit only `notifPrefs` and `appearance`; every other profile field is admin-writable.
+- After registration, members self-edit only `notifPrefs` and `appearance`; every other profile field is admin-writable, except the registration lifecycle fields and moves into or out of `rejected`, which only the registration callables write (`registrationDecisionUntouched`). Registration may not set those fields either.
+- A `rejected` applicant fails `isApproved()` like a pending one: they can sign in and use the self-service exceptions below, and nothing else. Reapplying restores `pending` with no privileges (AGENTS.md §4.3).
 - Admin and QA are separate axes:
   - review needs `qa == true`;
   - production authority (`pCanAdvanceProduction`) belongs to admins, **including Admin+QA**, and to approved non-QA assignees;
   - a non-admin QA user is denied production writes even if listed in `assigneeUids`.
 - Production authority is read from the **before** state, so a caller can't grant themselves access in the same write.
 - Callables re-read the caller's profile:
-  - `adminOverrideStatus`, `removeUser`, `bulkAssign` and the category-deletion callables require `role == 'admin'` and `disabled != true`;
+  - `adminOverrideStatus`, `removeUser`, `bulkAssign`, `rejectRegistration`, `reconsiderRegistration` and the category-deletion callables require `role == 'admin'` and `disabled != true`;
+  - `requestRegistrationReview` acts only on the caller's own uid and requires a rejected, non-disabled profile past its cooldown;
   - Academy staff callables use `requireStaff` / `isEditorProfile`;
   - learner callables use `courseAccessPrecondition` / `attemptPrecondition`.
 - `disabled == true` fails `isApproved()`, `isAdmin()`, `isAcademyEditor()` and the task rules' `p*` equivalents. These **self-service exceptions** check only document ownership, by design:
@@ -125,7 +127,7 @@ Update this file in the same change as any security-relevant behavior change.
 
 **Verified safeguards**
 - Default deny. Paths without a `match` (for example `academyLearnerMedia`) are inaccessible to clients. Server-owned collections are `allow write: if false`: `auditEvents`, `emailDeliveries`, `systemUsage`, `adminDiagnostics`, `reminderInstances`, `reminderDigests`, `adminOps`, `courseDraftChecks`; `notifications` create/delete; `quizAttempts` create/update.
-- Clients can't hard-delete `tasks`, `eventSeries`, `academyCategories` or `auditEvents`. Admin SDK code isn't bound by this.
+- Clients can't hard-delete `tasks`, `users` profiles, `eventSeries`, `academyCategories` or `auditEvents`. Removing a member goes through `removeUser`; registration decisions go through `functions/registration.js`. Admin SDK code isn't bound by this.
 - Field allowlists (`keys().hasOnly`, `diff().affectedKeys().hasOnly`), type checks and size limits on user-writable documents; `== request.time` for client timestamps.
 - Workflow, attribution and required links are enforced in rules (AGENTS.md §4.1).
 - The task-update rule resolves the caller's profile once (`p*` helpers) and uses mutually exclusive trash branches, to stay within the evaluation budget.
@@ -167,12 +169,13 @@ reports drift (read-only unless `--apply`).
 
 **Verified safeguards**
 - The only declared secret is `RESEND_API_KEY` (`defineSecret`), bound to the email-sending functions.
-- Identity comes from `request.auth.uid` and server data, not client-supplied uids or names. `bulkAssign` re-resolves crew; `adminOverrideStatus` stamps the actor and a server timestamp and requires a reason.
+- Audit events state only what has happened: a decision record states what its transaction committed; external effects (Auth disabling) are recorded as done only after they succeed; a resuming admin is recorded separately from the decision maker; a failed removal step is recorded with an error code, never the error text.
+- Identity comes from `request.auth.uid` and server data, not client-supplied uids or names. Admin decisions on a person (`removeUser` with `expectedStatus`, `rejectRegistration`, `reconsiderRegistration`) re-read the target in the deciding transaction and refuse stale requests. `bulkAssign` re-resolves crew; `adminOverrideStatus` stamps the actor and a server timestamp and requires a reason.
 - Idempotency:
   - deterministic ids and `create()` for audit events;
   - delivery leases;
   - quiz `submissionId`;
-  - the phased removal saga;
+  - the phased removal saga (owner-checked transitions under a bounded lease; atomic completion);
   - the notification id as the email idempotency key.
 - SSRF (`functions/linkMetadata.js`):
   - http(s) only, no credentials, default ports;
@@ -258,6 +261,7 @@ reports drift (read-only unless `--apply`).
 | Notification delivery identifiers | FCM device tokens; per-notification email delivery records (status, provider message id) | `users/{uid}/fcmTokens`, `emailDeliveries` |
 | User-generated content | task text, links and captions; comments, mentions and reactions; Academy comments; issue reports and feature requests; in-app notification text | `tasks`, `comments`, Academy collections, `issues`, `notifications` |
 | Audit history | actor uid and name on task activity and audit events | task `activity`, `auditEvents` |
+| Registration decisions | optional applicant-visible rejection message and dates on the profile; optional private admin note on the audit event only | `users/{uid}`, `auditEvents` |
 
 **Verified safeguards**
 - Removal deletes `email`, `notifPrefs` and FCM tokens, and keeps the name and uid for history.
@@ -326,9 +330,12 @@ cell is covered by an existing test; a cell the code doesn't meet is a finding.
 | Comment on an active task (own uid) | D | D | A | A | A | A | A | A | D |
 | Update own `notifPrefs` / `appearance` | D | A | A | A | A | A | A | A | A* |
 | Change privilege fields | D | D | D | D | D | D | A | A | D |
+| Delete a profile (client) | D | D | D | D | D | D | D | D | D |
+| Write registration lifecycle fields or `removalState`, or move a profile into or out of `rejected` (client) | D | D | D | D | D | D | D | D | D |
 | Write server-owned collections | D | D | D | D | D | D | D | D | D |
 
 \*One of the self-service exceptions listed in §2.
+A `rejected` applicant has the same access as the Pending column.
 
 **Academy**
 
@@ -349,7 +356,10 @@ cell is covered by an existing test; a cell the code doesn't meet is a finding.
 | Callable | Allowed | Must deny |
 |---|---|---|
 | `adminOverrideStatus` | active admin, non-empty reason, task not trashed | non-admin, disabled, missing reason, trashed task |
-| `removeUser` | active admin | self, the last active admin, non-admin, disabled |
+| `removeUser` | active admin | self, the last active admin, non-admin, disabled; target whose status no longer matches `expectedStatus`; `resumeOnly` with no unfinished removal (never starts one) |
+| `rejectRegistration` (reject or block) | active admin, target still pending, matching `expectedRound` | self, admin target, non-admin, disabled; target already approved, removed or disabled; block of a non-pending target; a different application round (including on a retry) |
+| `requestRegistrationReview` | the rejected applicant, after the cooldown | before the cooldown; pending, approved, removed or disabled profiles; another person's account |
+| `reconsiderRegistration` | active admin, target rejected on `expectedRound` | non-admin, disabled; target not rejected; a different application round |
 | `bulkAssign` | active admin | inactive, QA or ambiguous names; client-supplied foreign uids |
 | `submitQuizAttempt`, `completeLesson`, `finishCourse`, `requestQuizAttempt` | approved learner on a visible course | pending, disabled, unpublished or hidden course (non-editor); submit: over the limit or prerequisites unmet; request: attempts remaining or already passed |
 | `grantQuizAttempts`, `quizAttemptStatus`, `checkCoursePrerequisites`, `fetchVideoMetadata`, `fetchLinkMetadata` | active admin or approved `academyEditor` | learners, disabled; private-network URLs (link fetch) |

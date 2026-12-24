@@ -204,7 +204,7 @@ const checkCoursePrerequisites = onCall({ memory: "256MiB", timeoutSeconds: 30 }
   const ordered = P.orderedLessons(draft.data(), lessonsSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
   // v6.8: the whole publishable content of this revision — prerequisites, video
   // links and quiz answer keys — not only prerequisites.
-  const issues = [...P.validatePrerequisites(ordered), ...P.publishContentIssues(ordered)];
+  const issues = [...P.outlineCapacityIssues(draft.data().modules), ...P.validatePrerequisites(ordered), ...P.publishContentIssues(ordered)];
   // The verdict names the module order and prerequisite lists it approved; the
   // rules accept a published course/lesson only when they match it AND the
   // draft is still at this revision — a stale verdict authorises nothing.

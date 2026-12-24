@@ -93,7 +93,26 @@ function lessonAccess(course, lessons, progress) {
 function prerequisiteMapOf(ordered) {
   return Object.fromEntries((ordered || []).filter((l) => prereqList(l).length).map((l) => [l.id, prereqList(l)]));
 }
-/* Module list exactly as the publish step writes it (courseShape). */
+/* Outline limits — the same limits and wording as src/academyCapacity.js
+   (outlineCapacityIssues; keep the two in step). A course over a limit is never
+   cut down to fit: publishing is refused with a message until the author splits
+   the section (or removes sections). */
+const SECTION_LESSON_MAX = 200, SECTION_MAX = 50;
+function outlineCapacityIssues(modules) {
+  const mods = Array.isArray(modules) ? modules : [];
+  const name = (m) => (String((m && m.title) || "").trim() ? `“${String(m.title).trim()}”` : "The lessons without a section");
+  const out = [];
+  if (mods.length > SECTION_MAX) out.push({ kind: "sections", count: mods.length,
+    message: `This course has ${mods.length} sections. A course can have up to ${SECTION_MAX}: remove or merge sections, then publish.` });
+  for (const m of mods) {
+    const n = Array.isArray(m && m.lessonIds) ? m.lessonIds.length : 0;
+    if (n > SECTION_LESSON_MAX) out.push({ kind: "section", moduleId: m.id, count: n,
+      message: `${name(m)} has ${n} lessons. A section can hold up to ${SECTION_LESSON_MAX}: move some lessons to another section, then publish.` });
+  }
+  return out;
+}
+/* Module list exactly as the publish step writes it (courseShape). The bounds only
+   matter for an outline outlineCapacityIssues already refuses. */
 function normalizeModules(modules) {
   return (Array.isArray(modules) ? modules : []).slice(0, 50).map((m) => ({ id: m.id, title: String(m.title || "").slice(0, 120), lessonIds: (m.lessonIds || []).slice(0, 200) }));
 }
@@ -352,5 +371,5 @@ module.exports = {
   completeLessonDecision, finishDecision, quizMode, isRequired, orderedLessons, lessonCompleted, lessonAccess, readyToFinish,
   completionPrecondition, courseAccessPrecondition, prerequisiteStatus, prerequisiteMapOf, normalizeModules, validatePrerequisites, dependentsOf, lockedMessage, BROKEN_MESSAGE,
   legacyCompleted, progressStamp, attemptAllowance, TRACKED_PROVIDERS, MAX_PREREQUISITES, PROGRESS_MODEL,
-  validVideoRecord, publishContentIssues, publishRecord, publishedQuiz,
+  validVideoRecord, publishContentIssues, publishRecord, publishedQuiz, outlineCapacityIssues,
 };

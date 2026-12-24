@@ -42,7 +42,7 @@ export function normalizeText(text) {
 export function normalizeRow(raw) {
   if (raw == null) return "";
   if (typeof raw !== "object") return String(raw).trim();
-  return Object.keys(raw).sort().map((k) => k + "=" + String(raw[k] ?? "").trim()).join("");
+  return Object.keys(raw).sort().map((k) => k + "=" + String(raw[k] ?? "").trim()).join("\u0001");
 }
 
 // Content-based digest identifying the SOURCE (provenance/telemetry only — not the
@@ -64,7 +64,7 @@ export async function buildRowKeys(rawRows) {
     const norm = normalizeRow(rawRows[i]);
     const occ = seen.get(norm) || 0;
     seen.set(norm, occ + 1);
-    const full = await sha256Hex(norm + "" + occ);
+    const full = await sha256Hex(norm + "\u0002" + occ);
     const id = "imp_" + full.slice(0, 32);
     out.push({ id, key: id, fingerprint: full, occurrence: occ });
   }

@@ -28,6 +28,26 @@ test("opening a new-course screen writes nothing: a blank course isn't 'meaningf
   assert.equal(isMeaningfulCourse({ ...c, cover: { path: "x" } }, {}), true);
 });
 
+test("a new course is saved for any entered detail, not only title/cover/about/lessons", () => {
+  const c = blankCourse("lighting");
+  const yes = [
+    { outcomes: ["Light a portrait"] }, { requirements: ["A camera"] },
+    { topicIds: ["t1"] }, { topics: ["Portraits"] },
+    { previewVideo: { provider: "youtube", id: "abc" } },
+    { priorKnowledge: { courseIds: ["c9"] } }, { priorKnowledge: { note: "Basic exposure" } },
+    { modules: [{ id: "m1", title: "Setup", lessonIds: [] }] },
+    { modules: [{ id: "m1", title: "", lessonIds: [] }, { id: "m2", title: "", lessonIds: [] }] },
+    { level: "intermediate" },
+  ];
+  for (const patch of yes) assert.equal(isMeaningfulCourse({ ...c, ...patch }, {}), true, JSON.stringify(patch));
+  const no = [
+    { outcomes: ["", "  "] }, { requirements: [" "] }, { priorKnowledge: { courseIds: [], note: " " } },
+    { modules: [{ id: "m1", title: "  ", lessonIds: [] }] }, { level: "beginner" }, { previewVideo: null },
+  ];
+  for (const patch of no) assert.equal(isMeaningfulCourse({ ...c, ...patch }, {}), false, JSON.stringify(patch));
+  assert.equal(isMeaningfulCourse({}, undefined), false, "missing fields read as empty");
+});
+
 test("draft from a live course keeps lesson ids, module order and answer keys; legacy courses without modules get one section", () => {
   const live = { title: "T", category: "photo", level: "beginner", modules: [{ id: "m1", title: "", lessonIds: ["b", "a"] }], status: "published", lessonCount: 2 };
   const lessons = [{ id: "a", title: "A", quiz: { mode: "required", questions: [{ id: "q", options: [{ id: "o1" }] }] } }, { id: "b", title: "B" }];
@@ -326,4 +346,18 @@ test("courseTimeFacts: video time and reading estimates stay separate; unknowns 
   f = courseTimeFacts([{ durationMinutes: 10 }, { bonus: true, video: {}, videoMeta: { durationSec: 120 } }]);
   assert.deepEqual(f.required, ["~10 min reading & exercises"]);
   assert.equal(f.bonus, "1 bonus lesson: 2 min of video");
+});
+
+test("runtime: rounded once, so minutes are always 0–59 (never “1 h 60 min”)", () => {
+  assert.equal(formatRuntime(0), "");
+  assert.equal(formatRuntime(29), "29 s");                 // under half a minute
+  assert.equal(formatRuntime(45), "1 min");
+  assert.equal(formatRuntime(60), "1 min");
+  assert.equal(formatRuntime(3599), "1 h");                // was "60 min"
+  assert.equal(formatRuntime(3600), "1 h");
+  assert.equal(formatRuntime(7199), "2 h");                // was "1 h 60 min"
+  assert.equal(formatRuntime(7200), "2 h");
+  assert.equal(formatRuntime(3600 + 89), "1 h 1 min");
+  for (const bad of [undefined, null, "abc", NaN, Infinity, -1, -3600]) assert.equal(formatRuntime(bad), "", String(bad));
+  for (const bad of [NaN, Infinity, -65]) assert.equal(formatClock(bad), "", String(bad));
 });

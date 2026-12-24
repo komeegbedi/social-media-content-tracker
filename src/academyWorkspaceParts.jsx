@@ -17,15 +17,28 @@ import { isSafeHref, MARKDOWN_HELP, MARKDOWN_HELP_V2, MD_LEGACY, MD_CURRENT } fr
 import { markdownToHtml, htmlToMarkdown, canEditVisually } from "./academyRichText.js";
 import { LinkPopover, linkContext, createLink, updateLink, removeLink, unlinkRange, relinkRange, openLinkSafely } from "./academyLinkEditor.jsx";
 import { newId, DEFAULT_PASS_MARK } from "./academyProgress.js";
-import { isMeaningfulCourse } from "./academyDrafts.js";
+import { isMeaningfulCourse, planDraftLessonWrites, refreshHead } from "./academyDrafts.js";
 import { isOnline, isOfflineError } from "./useOnline.js";
 import { normalizeLinkInput, isValidResourceUrl, newLink, applyLinkMeta, sourceLabel } from "./academyLinks.js";
-import { loadCourseWorkspace, saveCourseDraft, cleanupDraftImages, fetchLinkMetadata, useDraftHead } from "./academyData.js";
+import { loadCourseWorkspace, saveCourseDraft, cleanupDraftImages, reportImageCleanupFailure, fetchLinkMetadata, useDraftHead } from "./academyData.js";
+import { textUsage } from "./academyTextLimit.js";
+
+/* A "fix this" target inside a collapsed <details> (e.g. the trailer under "Additional
+   details") can't be seen or focused: open every enclosing <details> first. */
+export function revealField(el) {
+  for (let d = el && el.closest ? el.closest("details") : null; d; d = d.parentElement ? d.parentElement.closest("details") : null) d.open = true;
+  return el;
+}
 
 /* =====================================================================
    Course draft store
    ===================================================================== */
 const SAVE_DELAY = 800;
+// How long Publish / Preview / a leave-save wait for a save that is still running. When it
+// is still running after that, they stop with a message — they never go on as if it had
+// finished (its revision isn't confirmed yet).
+export const SAVE_WAIT_MS = 60000;
+const CONFLICT_MESSAGE = "Someone else saved changes to this course while you were editing.";
 /* useCourseDraft(cid, me, { blank }) → {
      status: "loading" | "ready" | "missing" | "error",
      model: { course, lessons, head:{rev,publishedRev}, draftExists, liveCourse, liveLessons },
@@ -39,24 +52,31 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
   const [model, setModel] = useState(null);
   const [save, setSave] = useState({ state: "idle", message: "" });
   const m = useRef(null);                                   // latest model (for async flush)
-  const dirty = useRef({ course: false, lessons: new Set(), deleted: new Set(), writeAll: false });
+  // `lessons` = ids of lessons touched (added, edited or removed) since the last save. Whether
+  // each is written or deleted is decided from the model at save time (planDraftLessonWrites).
+  const dirty = useRef({ course: false, lessons: new Set(), writeAll: false });
+  const isDirty = () => dirty.current.course || dirty.current.lessons.size > 0;
+  const gen = useRef(0);                                    // bumped on every (re)load
   const images = useRef(new Set());                         // replaced uploads awaiting clean-up
   const timer = useRef(0);
   const saving = useRef(false);
   const again = useRef(false);
   const remoteRev = useRef(0);
+  const refreshGen = useRef(0);                             // only the latest published-side refresh applies
   const onFirst = useRef(onFirstSave); onFirst.current = onFirstSave;
   const meRef = useRef(me); meRef.current = me;
 
   const commit = (next) => { m.current = next; setModel(next); };
   const load = useCallback(async () => {
     setStatus("loading");
+    const g = ++gen.current;                                // a save started before this load is stale
     try {
       const r = await loadCourseWorkspace(cid);
+      if (g !== gen.current) return;
       if (!r.course && !blank) { setStatus("missing"); return; }
       const course = r.course || blank;
       commit({ course, lessons: r.lessons || {}, head: r.head, draftExists: r.draftExists, liveCourse: r.liveCourse, liveLessons: r.liveLessons });
-      dirty.current = { course: false, lessons: new Set(), deleted: new Set(), writeAll: !r.draftExists };
+      dirty.current = { course: false, lessons: new Set(), writeAll: !r.draftExists };
       setSave({ state: "idle", message: "" });
       setStatus("ready");
     } catch (e) { setStatus("error"); setSave({ state: "error", message: e?.message || "Couldn't load this course." }); }
@@ -67,33 +87,27 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
     clearTimeout(timer.current);
     const cur = m.current; if (!cur) return null;
     const d = dirty.current;
-    const anyDirty = d.course || d.lessons.size || d.deleted.size || (d.writeAll && cur.draftExists === false && force);
+    const anyDirty = d.course || d.lessons.size || (d.writeAll && cur.draftExists === false && force);
     if (!anyDirty && cur.draftExists) { setSave((s) => (s.state === "pending" ? { state: "saved", message: "" } : s)); return cur.head.rev; }
     if (!cur.draftExists && !force && !isMeaningfulCourse(cur.course, cur.lessons)) { setSave({ state: "idle", message: "" }); return null; }
     if (saving.current) { again.current = true; return null; }
     saving.current = true;
-    const snap = { course: d.course, lessons: new Set(d.lessons), deleted: new Set(d.deleted), writeAll: d.writeAll || !cur.draftExists };
-    dirty.current = { course: false, lessons: new Set(), deleted: new Set(), writeAll: false };
+    const g = gen.current;
+    const snap = { course: d.course, lessons: new Set(d.lessons), writeAll: d.writeAll || !cur.draftExists };
+    dirty.current = { course: false, lessons: new Set(), writeAll: false };
     setSave({ state: "saving", message: "" });
+    // Write or delete each touched lesson according to the model being saved.
+    const plan = planDraftLessonWrites(cur.lessons, [...snap.lessons], { writeAll: snap.writeAll });
+    let rev;
     try {
-      const rev = await saveCourseDraft(meRef.current, cid, { course: cur.course, lessons: cur.lessons, dirtyLessonIds: [...snap.lessons], deletedLessonIds: [...snap.deleted], baseRev: cur.head.rev, writeAll: snap.writeAll });
-      const wasNew = !cur.draftExists;
-      const after = { ...m.current, head: { ...m.current.head, rev }, draftExists: true };
-      commit(after);
-      saving.current = false;
-      const stillDirty = dirty.current.course || dirty.current.lessons.size || dirty.current.deleted.size;
-      setSave({ state: stillDirty ? "pending" : "saved", message: "" });
-      if (wasNew && onFirst.current) onFirst.current();
-      if (images.current.size) { const cands = [...images.current]; images.current.clear(); cleanupDraftImages(cid, cands, after).catch(() => {}); }
-      if (remoteRev.current > rev) setSave({ state: "conflict", message: "Someone else saved changes to this course while you were editing." });
-      if (again.current || stillDirty) { again.current = false; timer.current = setTimeout(() => flush(), 150); }
-      return rev;
+      rev = await saveCourseDraft(meRef.current, cid, { course: cur.course, lessons: cur.lessons, dirtyLessonIds: plan.upserts, deletedLessonIds: plan.deletes, baseRev: cur.head.rev, writeAll: snap.writeAll });
     } catch (e) {
-      saving.current = false;
-      // put the unsaved work back — nothing typed is ever lost
+      saving.current = false; again.current = false;
+      if (g !== gen.current) return null;                   // reloaded meanwhile: this attempt is moot
+      // put the unsaved work back — nothing typed is ever lost. Only WHICH lessons were
+      // touched is kept; the retry decides write vs delete from the model as it is then.
       dirty.current.course = dirty.current.course || snap.course;
       snap.lessons.forEach((x) => dirty.current.lessons.add(x));
-      snap.deleted.forEach((x) => dirty.current.deleted.add(x));
       dirty.current.writeAll = dirty.current.writeAll || snap.writeAll;
       if (e?.code === "conflict") setSave({ state: "conflict", message: e.message });
       // Draft saves are transactions, which can't be queued offline: say so, keep
@@ -102,6 +116,28 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
       else setSave({ state: "error", message: e?.code === "permission-denied" ? "You don't have permission to save this course." : (e?.message || "Couldn't save.") });
       return null;
     }
+    saving.current = false;
+    if (g !== gen.current) { again.current = false; return null; }   // reloaded meanwhile: the reload's state wins
+    const wasNew = !cur.draftExists;
+    const after = { ...m.current, head: { ...m.current.head, rev }, draftExists: true };
+    commit(after);
+    const stillDirty = isDirty();
+    setSave({ state: stillDirty ? "pending" : "saved", message: "" });
+    // A failing first-save callback must not turn a SUCCESSFUL save into a reported failure.
+    if (wasNew && onFirst.current) { try { onFirst.current(); } catch { /* the save itself succeeded */ } }
+    if (images.current.size) {
+      const cands = [...images.current]; images.current.clear();
+      // Nothing is lost track of: a check that couldn't run (offline) or a delete that failed
+      // is tried again after the next save (references are checked again then); a failed
+      // delete is also recorded for an admin.
+      const retry = (paths) => paths.forEach((p) => images.current.add(p));
+      cleanupDraftImages(cid, cands, () => m.current).then(
+        (failed) => { if (failed.length) { retry(failed); reportImageCleanupFailure(failed, `course ${cid}`); } },
+        () => retry(cands));
+    }
+    if (remoteRev.current > rev) setSave({ state: "conflict", message: CONFLICT_MESSAGE });
+    if (again.current || stillDirty) { again.current = false; timer.current = setTimeout(() => flush(), 150); }
+    return rev;
   }, [cid]);   // stable: `me` is read through a ref, so a new profile object never re-creates flush
   const schedule = () => { setSave((s) => (s.state === "conflict" || (s.state === "offline" && !isOnline()) ? s : { state: "pending", message: "" })); clearTimeout(timer.current); timer.current = setTimeout(() => { if (isOnline()) flush(); else setSave((s) => (s.state === "conflict" ? s : { state: "offline", message: "" })); }, SAVE_DELAY); };
 
@@ -111,8 +147,14 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
     const r = Number(head.data?.rev || 0);
     remoteRev.current = r;
     if (!m.current || saving.current) return;
-    if (r > Number(m.current.head.rev || 0)) setSave({ state: "conflict", message: "Someone else saved changes to this course while you were editing." });
+    if (r > Number(m.current.head.rev || 0)) setSave({ state: "conflict", message: CONFLICT_MESSAGE });
   }, [head.data?.rev]);
+  // Wait for a running save to finish; if it's still running after SAVE_WAIT_MS, stop with
+  // a message rather than carry on with a revision that isn't confirmed yet.
+  const waitIdle = async () => {
+    for (let i = 0; saving.current && i < SAVE_WAIT_MS / 100; i++) await new Promise((r) => setTimeout(r, 100));
+    if (saving.current) throw Object.assign(new Error("A save is still in progress. Wait a moment, then try again."), { code: "saving" });
+  };
 
   // Leaving with unsaved work: try a last save, and ask the browser to warn.
   useEffect(() => {
@@ -132,45 +174,60 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
   // Leaving the screen with unsaved work: one last save attempt — on UNMOUNT only
   // (not whenever flush's dependencies change, which could loop while failing).
   const flushRef = useRef(flush); flushRef.current = flush;
-  useEffect(() => () => { if (dirty.current.course || dirty.current.lessons.size || dirty.current.deleted.size) flushRef.current(); }, []);
+  // A save still in flight at unmount re-runs afterwards if anything is still dirty.
+  useEffect(() => () => { if (saving.current) again.current = true; else if (isDirty()) flushRef.current(); }, []);
 
   const api = useMemo(() => ({
     updateCourse: (patch) => { commit({ ...m.current, course: { ...m.current.course, ...patch } }); dirty.current.course = true; schedule(); },
     updateLesson: (id, patch) => { commit({ ...m.current, lessons: { ...m.current.lessons, [id]: { ...m.current.lessons[id], ...patch } } }); dirty.current.lessons.add(id); dirty.current.course = true; schedule(); },
-    addLesson: (id, lesson, modules) => { commit({ ...m.current, course: { ...m.current.course, modules }, lessons: { ...m.current.lessons, [id]: { createdAtMs: Date.now(), ...lesson } } }); dirty.current.lessons.add(id); dirty.current.deleted.delete(id); dirty.current.course = true; schedule(); },
-    deleteLesson: (id, modules) => { const lessons = { ...m.current.lessons }; const gone = lessons[id]; delete lessons[id]; commit({ ...m.current, course: { ...m.current.course, modules }, lessons }); dirty.current.lessons.delete(id); dirty.current.deleted.add(id); dirty.current.course = true; if (gone?.thumb?.path) images.current.add(gone.thumb.path); schedule(); },
+    // A restored lesson (Undo) takes its image back off the clean-up list.
+    addLesson: (id, lesson, modules) => { commit({ ...m.current, course: { ...m.current.course, modules }, lessons: { ...m.current.lessons, [id]: { createdAtMs: Date.now(), ...lesson } } }); dirty.current.lessons.add(id); dirty.current.course = true; if (lesson?.thumb?.path) images.current.delete(lesson.thumb.path); schedule(); },
+    deleteLesson: (id, modules) => { const lessons = { ...m.current.lessons }; const gone = lessons[id]; delete lessons[id]; commit({ ...m.current, course: { ...m.current.course, modules }, lessons }); dirty.current.lessons.add(id); dirty.current.course = true; if (gone?.thumb?.path) images.current.add(gone.thumb.path); schedule(); },
     setModules: (modules) => { commit({ ...m.current, course: { ...m.current.course, modules } }); dirty.current.course = true; schedule(); },
     imageReplaced: (path) => { if (path) images.current.add(path); },
     flushNow: () => flush(),
     getModel: () => m.current,
     /* Anything typed that the server hasn't confirmed yet (used before a reload). */
-    hasUnsaved: () => saving.current || dirty.current.course || dirty.current.lessons.size > 0 || dirty.current.deleted.size > 0,
+    hasUnsaved: () => saving.current || isDirty(),
     /* Wait for in-flight saves, then save everything still dirty. Resolves to
        the saved rev, or throws with the reason (used before Publish/Preview). */
     settle: async ({ force = false } = {}) => {
-      for (let i = 0; i < 100 && saving.current; i++) await new Promise((r) => setTimeout(r, 100));
-      const isDirty = () => dirty.current.course || dirty.current.lessons.size || dirty.current.deleted.size;
+      await waitIdle();
       for (let i = 0; i < 3 && (isDirty() || (force && !m.current.draftExists)); i++) {
         const r = await flush({ force });
         if (r == null && !saving.current) break;
-        for (let j = 0; j < 100 && saving.current; j++) await new Promise((res) => setTimeout(res, 100));
+        await waitIdle();
       }
       if (isDirty() || (force && !m.current.draftExists)) throw new Error("Your latest changes haven't saved yet. Fix the save problem shown at the top, then try again.");
+      // The baseline is confirmed only while no other save has been seen since.
+      if (remoteRev.current > Number(m.current.head.rev || 0)) throw Object.assign(new Error(CONFLICT_MESSAGE), { code: "conflict" });
       return m.current.head.rev;
     },
-    /* Re-read only the published side + head after a publish (no skeleton flash). */
+    /* Re-read only the published side after a publish (no skeleton flash). The editing
+       baseline and the editor's content are left as they are (refreshHead): a newer draft
+       saved by someone else is reported as a conflict, never adopted silently. Only the
+       latest refresh applies; one that read before a reload is ignored. */
     refreshLive: async () => {
+      const g = gen.current, rg = ++refreshGen.current;
       const r = await loadCourseWorkspace(cid);
-      commit({ ...m.current, head: { ...m.current.head, ...r.head }, liveCourse: r.liveCourse, liveLessons: r.liveLessons, draftExists: r.draftExists || m.current.draftExists });
+      if (g !== gen.current || rg !== refreshGen.current || !m.current) return;
+      const h = refreshHead(m.current.head, r.head);
+      commit({ ...m.current, head: h.head, ...(h.stale ? {} : { liveCourse: r.liveCourse, liveLessons: r.liveLessons }), draftExists: r.draftExists || m.current.draftExists });
+      if (h.remoteAhead) {
+        remoteRev.current = Math.max(remoteRev.current, h.remoteRev);
+        if (!saving.current) setSave({ state: "conflict", message: CONFLICT_MESSAGE });   // a running save reports it when it ends
+      }
     },
+    /* A conflict found outside the store (a publish refused because the draft moved on):
+       keep everything typed here and ask, as for a save conflict. */
+    markConflict: () => setSave({ state: "conflict", message: CONFLICT_MESSAGE }),
     ensureSaved: async () => { if (!m.current.draftExists) await flush({ force: true }); if (!m.current.draftExists) throw new Error("Couldn't create the draft yet. Check your connection and try again."); return { courseId: cid }; },
     reloadFromServer: () => load(),
     overwriteRemote: async () => { const r = Number(head.data?.rev || 0); commit({ ...m.current, head: { ...m.current.head, rev: r } }); dirty.current.writeAll = true; dirty.current.course = true; setSave({ state: "pending", message: "" }); await flush(); },
-    afterPublish: (rev, liveCourse, liveLessons) => commit({ ...m.current, head: { rev, publishedRev: rev }, liveCourse, liveLessons }),
     /* Publishing bumps the draft's rev too. Run it as OUR write so the
        "changed elsewhere" watcher doesn't mistake it for another editor. */
     runPublish: async (fn) => {
-      for (let i = 0; i < 100 && saving.current; i++) await new Promise((r) => setTimeout(r, 100));
+      await waitIdle();
       saving.current = true;
       try {
         const res = await fn();
@@ -178,7 +235,9 @@ export function useCourseDraft(cid, me, { blank = null, onFirstSave } = {}) {
         return res;
       } finally {
         saving.current = false;
-        if (remoteRev.current > Number(m.current.head.rev || 0)) setSave({ state: "conflict", message: "Someone else saved changes to this course while you were editing." });
+        if (remoteRev.current > Number(m.current.head.rev || 0)) setSave({ state: "conflict", message: CONFLICT_MESSAGE });
+        // Edits typed while publishing were held back (flush deferred them): save them now.
+        else if (again.current || isDirty()) { again.current = false; schedule(); }
       }
     },
   }), [flush, load, head.data?.rev]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -248,6 +307,7 @@ export function RichTextField({ id, label, value, format = MD_LEGACY, onChange, 
   const linkBtn = useRef(null);
   const [modeNote, setModeNote] = useState("");
   const lblId = `${id}-lbl`;
+  const usage = textUsage(value);                  // near / over the shared limit (academyTextLimit.js)
 
   const paint = (src) => { touched.current = false; if (ed.current) { ed.current.innerHTML = markdownToHtml(src, fmtRef.current) || "<p><br></p>"; setEmpty(!String(src || "").trim()); } };
   // first paint + external changes (reload, undo, another tab) — never on our own typing
@@ -264,7 +324,9 @@ export function RichTextField({ id, label, value, format = MD_LEGACY, onChange, 
     if (!ed.current) return;
     if (edited) touched.current = true;
     if (!touched.current) return;                 // focus/blur without editing: write nothing
-    const md = htmlToMarkdown(ed.current).slice(0, 20000);
+    // never cut short here: over-long text is shown as over the limit (textUsage)
+    // and refused by the save with a message, while it stays in the editor
+    const md = htmlToMarkdown(ed.current);
     setEmpty(!ed.current.textContent.trim() && !ed.current.querySelector("li"));
     if (md !== last.current || (edited && fmtRef.current !== MD_CURRENT)) { last.current = md; fmtRef.current = MD_CURRENT; onChange(md, MD_CURRENT); }
   };
@@ -365,7 +427,7 @@ export function RichTextField({ id, label, value, format = MD_LEGACY, onChange, 
               aria-label={inLink ? `Edit link (${MOD}K)` : `Link (${MOD}K)`} title={inLink ? `Edit link (${MOD}K)` : `Link (${MOD}K)`} className={inLink ? "on" : undefined}><LinkIcon className="hi hi-xs" aria-hidden="true" />{inLink ? "Edit link" : "Link"}</button>
           </div>
           <div id={id} ref={ed} className={"ac-rte ac-md" + (empty ? " is-empty" : "")} contentEditable suppressContentEditableWarning
-            role="textbox" aria-multiline="true" aria-labelledby={lblId} tabIndex={0} data-placeholder={placeholder}
+            role="textbox" aria-multiline="true" aria-labelledby={lblId} aria-describedby={usage ? `${id}-usage` : undefined} tabIndex={0} data-placeholder={placeholder}
             style={{ minHeight: `${Math.max(3, rows) * 1.55}em` }}
             onInput={() => emit(true)} onBlur={() => emit(false)} onKeyDown={onKey} onPaste={onPaste} onClick={onEditorClick} onAuxClick={(e) => { if (e.target.closest?.("a")) e.preventDefault(); }} />
           {linking && <LinkPopover key={linking.ctx.mode + (linking.ctx.anchor ? "a" : "") } ctx={linking.ctx} getRect={linkRect} idBase={id}
@@ -373,12 +435,14 @@ export function RichTextField({ id, label, value, format = MD_LEGACY, onChange, 
         </>
       ) : (
         <>
-          <textarea id={id} rows={rows} value={value || ""} placeholder={placeholder} maxLength={20000} aria-labelledby={lblId}
+          <textarea id={id} rows={rows} value={value || ""} placeholder={placeholder} aria-labelledby={lblId} aria-describedby={usage ? `${id}-usage` : undefined}
             onChange={(e) => { last.current = e.target.value; onChange(e.target.value, format); }} className="ac-mdsource" spellCheck />
           <div className="ac-hint">{forcedSource && !modeNote ? "Shown as Markdown source so its formatting stays exactly as written. " : ""}{format === MD_CURRENT ? MARKDOWN_HELP_V2 : MARKDOWN_HELP}</div>
         </>
       )}
       {modeNote && <div className="ac-hint" role="status">{modeNote}</div>}
+      {/* polite (status), not an alert: it changes with every keystroke */}
+      {usage && <div id={`${id}-usage`} className={usage.level === "over" ? "ac-fielderr" : "ac-hint"} role="status">{usage.message}</div>}
       {hint && <div className="ac-hint">{hint}</div>}
     </div>
   );
@@ -462,6 +526,19 @@ const blankQ = () => ({ id: newId(), prompt: "", multi: false, options: [{ id: n
    them yet (only after the author touched that control or tried to publish —
    an untouched new form never opens covered in errors). */
 export const PublishCheckCtx = React.createContext(null);
+/* An editor field whose on-screen text hasn't become stored data yet (e.g. a
+   video link that isn't valid) reports it here while it's shown, so publishing
+   is blocked instead of using the last stored value. Cleared when fixed or when
+   the field goes away. */
+export function useUnresolvedInput(item, field, label, message) {
+  const ctx = React.useContext(PublishCheckCtx);
+  const report = ctx && ctx.reportInput;
+  React.useEffect(() => {
+    if (!report) return undefined;
+    report(item, field, message ? { key: `in:${item}:${field}`, kind: "missing", item, field, label, message, blocker: `${label}: ${message}`, fix: "Fix link" } : null);
+    return () => report(item, field, null);
+  }, [report, item, field, label, message]);
+}
 export function usePublishErr(item) {
   const ctx = React.useContext(PublishCheckCtx);
   return (field, controlId) => {

@@ -333,7 +333,23 @@ service cloud.firestore {
         && request.resource.data.get('qa', false) == false
         && request.resource.data.get('captions', false) == false
         && request.resource.data.get('lead', false) == false
-        && request.resource.data.get('academyEditor', false) == false;
+        && request.resource.data.get('academyEditor', false) == false
+        && !request.resource.data.keys().hasAny(registrationLifecycleFields());
+
+      // Registration decisions (reject, block, review again, reconsider) are made only
+      // by callables (functions/registration.js), in transactions with an audit event,
+      // and a removal's progress marker (removalState) only by the removal saga.
+      // So no client — admin included — may write these fields, or move a profile
+      // into or out of 'rejected'.
+      function registrationLifecycleFields() {
+        return ['applicationRound', 'rejectedAt', 'rejectedBy', 'reapplyAfter', 'rejectionMessage',
+                'previouslyRejectedAt', 'pendingSource', 'reappliedAt', 'reconsideredAt', 'reconsideredBy',
+                'removalState', 'removalFailedPhase'];
+      }
+      function registrationDecisionUntouched() {
+        return !request.resource.data.diff(resource.data).affectedKeys().hasAny(registrationLifecycleFields())
+          && ((resource.data.get('status', '') == 'rejected') == (request.resource.data.get('status', '') == 'rejected'));
+      }
 
       // A QA reviewer is a distinct, non-production department: they must never
       // carry production skills (that's what makes them staffable/recommended).
@@ -346,10 +362,13 @@ service cloud.firestore {
       // to the QA invariant. Members may self-edit ONLY their notification
       // preferences and appearance — nothing else (changing their own
       // skills/flags could game auto-assignment).
-      allow update: if (isAdmin() && qaInvariantOk(request.resource.data))
+      allow update: if (isAdmin() && qaInvariantOk(request.resource.data) && registrationDecisionUntouched())
         || (signedIn() && request.auth.uid == uid
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['notifPrefs', 'appearance']));
-      allow delete: if isAdmin();
+      // Profiles are never deleted by a client: removing a member goes through the
+      // removeUser callable, and registration decisions through rejectRegistration
+      // (tombstone or rejection + audit).
+      allow delete: if false;
 
       // Web-push device tokens: a user manages only their own.
       match /fcmTokens/{token} {
@@ -553,8 +572,10 @@ service cloud.firestore {
     //                                     `earned` (server-only, via submitQuizAttempt)
     //   quizAttempts/{uid}/attempts/{id}  server-written attempts; learner reads own
     //
-    // Roles: editor = admin OR the course's instructorUid; leader = admin OR
-    // lead == true (may read any learner's progress/attempts). Drafts are
+    // Roles: editor = a GLOBAL Academy editor — an approved admin, or an approved
+    // member with academyEditor == true (isAcademyEditor; instructorUid grants
+    // nothing); leader = admin OR lead == true (may read any learner's
+    // progress/attempts). Drafts are
     // invisible to everyone but editors — the status gate is applied on every
     // read of a course and its subcollections.
     // =====================================================================
@@ -1012,10 +1033,19 @@ service cloud.firestore {
     // The denormalised hidden-category list the course rules consult.
     match /academySettings/categoryIndex {
       allow read: if isApproved();
+      // Every client writer changes ONE category's ids (the category plus at most one
+      // legacy alias): creation adds its id, hide/restore adds or removes its ids. So a
+      // write may add at most 2 ids and remove at most 2, so a list rebuilt from a stale or
+      // empty client copy can't drop other categories' entries. Server paths (deletion
+      // finalize, seed) use the Admin SDK.
       allow write: if isAdmin()
         && request.resource.data.keys().hasOnly(['hidden', 'updatedAt', 'updatedBy'])
         && request.resource.data.get('hidden', []) is list
-        && request.resource.data.updatedAt == request.time;
+        && request.resource.data.updatedAt == request.time
+        && (resource == null
+          ? request.resource.data.get('hidden', []).size() <= 2
+          : (request.resource.data.get('hidden', []).toSet().difference(resource.data.get('hidden', []).toSet()).size() <= 2
+            && resource.data.get('hidden', []).toSet().difference(request.resource.data.get('hidden', []).toSet()).size() <= 2));
     }
 
     // Learn-home settings. Admin-managed, approved members read.

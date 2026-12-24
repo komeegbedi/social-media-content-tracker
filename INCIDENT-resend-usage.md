@@ -1,5 +1,12 @@
 # P0 Incident — Resend Email Usage shows impossible `3,001 / 3,000`
 
+> **Current status (checked against the code on 2026-12-20).** This file is the incident record
+> as written at the time. The current remediation record is
+> [`docs/incident-resend-usage.md`](docs/incident-resend-usage.md). One difference from the code
+> today: the per-delivery `reservedUnits` reservation described below isn't in
+> `functions/emailQuota.js`. `reserve` adds one unit per delivery (`reservedCount`), and
+> `settleReservation` settles that unit.
+
 **Status:** Containment + accounting-unit fixes implemented and fully tested. **Nothing deployed. No production data mutated. No production test email sent.** Each stage below is gated on your explicit authorization.
 
 **Two earlier conclusions were overstated and are now corrected:**

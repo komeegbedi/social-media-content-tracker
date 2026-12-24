@@ -56,8 +56,9 @@ Admin SDK, which bypasses rules (SECURITY.md §1).
 | Path | Purpose |
 |---|---|
 | `src/App.jsx` | App shell and most screens |
-| `src/data.js` | Pure business logic (workflow, permissions, assignment, capacity), mirrored by rules. `grep` treats it as binary: use `grep -a` |
+| `src/data.js` | Pure business logic (workflow, permissions, assignment, capacity), mirrored by rules |
 | `src/workflowTransition.js` | `planTransition`, the transactional status-transition planner |
+| `src/taskEdit.js`, `src/taskFieldSave.js` | Admin editor save planner; per-field production saves (links, blocker) |
 | `src/notificationPolicy.js` | Notification eligibility; mirrored by `functions/notificationPolicy.js` |
 | `src/nav.js`, `src/navHooks.js` | URL-driven routing (`useNav()`) |
 | `src/academy*.js`, `src/Academy*.jsx` | Academy UI, drafts, publish, uploads, markdown |
@@ -153,52 +154,67 @@ outcome) is an **administrative override**, available only through the
 - A status change appends exactly one activity entry with the caller's uid; a same-status edit can't change `activity`; the log can grow by at most one entry per write. A client-written `admin_override` entry is denied for every role.
 - Required links (`pRequiredLinksPresent`): Reel → `video`; Poster → `ig` and `landscape`; Photography → `photos`. They're needed to move into, or be created in, In Review / Approved / Ready to Post / Posted.
 - Non-admin members may change only the fields in `pMemberFieldsOk`. `links`/`blockedOn` need production authority; `caption`/`postLink` need posting authority. Admins aren't limited by that allowlist.
-- Client transitions go through `planTransition` in a transaction: already at the destination → no-op; unexpected source status → no write.
+- Client transitions go through `planTransition` in a transaction: already at the destination → no-op; unexpected source status → no write. Unsaved link edits travel with the transition as `linkEdits`, merged onto the links read in the transaction; a race loser refused by the rules is re-run once (`retryTransitionOnce`).
+- Admin editor saves go through `planTaskEdit` (`src/taskEdit.js`) in a transaction: only the fields changed in the form are written, a field someone else changed meanwhile is a conflict, and assignment identity is re-derived only when the assignment was edited. Content links and "Waiting on" are saved per field (`links.<key>`, `src/taskFieldSave.js`), and "Saved" is shown only after the write is acknowledged.
 
 ### 4.2 Roles and assignment
 
 - Profile flags: `role: 'admin'`, `qa`, `captions`, `lead`, `academyEditor`, plus `department`. Flags combine.
 - Review authority requires an approved, non-disabled user with `qa == true`. Admin+QA reviews because of `qa`, not because of admin.
 - **Production authority** (`pCanAdvanceProduction` in `firestore.rules`) = admin, or an approved non-QA assignee. So a non-admin QA user can't do production work even if assigned, but Admin+QA can, through the admin axis.
-- **Staffing eligibility** is separate: `isProductionMember` / `isAssignable` (`src/data.js`) exclude every QA user, admins included, from crew pickers, auto-assignment and capacity. `qaInvariantOk` forbids `skills` on a QA profile.
+- **Staffing eligibility** is separate: `isProductionMember` / `isAssignable` (`src/data.js`) exclude every QA user, admins included, from crew pickers, auto-assignment and capacity. `isAssignable` also requires an active (not `disabled`), available account, as the server does (`bulkAssign`, `reassignTargetIssue`); a disabled person's existing tasks still show them as owner. `qaInvariantOk` forbids `skills` on a QA profile.
 - Production authority is by uid: `assigneeUids` absent → legacy owner-name fallback; present (even `[]`) → uid only. A valid stored uid is kept across renames rather than re-derived from the name (`functions/assignmentIdentity.js`).
-- Server paths re-resolve identity rather than trusting client uids: `bulkAssign`, assignment notifications (`functions/assignmentRecipients.js`). Ambiguous or ineligible names are left unresolved and reported.
+- Server paths re-resolve identity rather than trusting client uids: `bulkAssign`, assignment notifications (`functions/assignmentRecipients.js`), reminder owner/crew recipients (`resolveTaskRecipients` in `functions/lib.js`, via `functions/assignmentIdentity.js`). Ambiguous or ineligible names are left unresolved and reported.
+- A removal's reassignment target must be able to take production work (`reassignTargetIssue` in `functions/taskDetach.js`, mirroring `isAssignable`). It's checked when the removal is requested, when the detach decision is made (stored once as `detachDecision`, the record of what was decided) and again inside every chunk's transaction, together with that chunk's task writes. Once the target can't take the work, the rest is left unassigned (`reassignStopped`, sticky across workers); tasks already moved stay moved. The op counts owner slots moved (`detachCounts`), and the callable and the `user_removed` audit event report `reassignment` (`all` / `partial` / `none`) with `reassignFallback`, so the admin is told when only part was reassigned.
 - Clients can create tasks or change assignment fields only as an admin.
 
 ### 4.3 Account lifecycle
 
-- New sign-ups self-create a pending member profile; an admin approves them and sets privilege flags.
+- Account states (`status`): `pending`, `approved`, `rejected`, `removed`. The client gate is `accessScreenFor` (`src/registration.js`): pending → pending screen; rejected → rejected screen; disabled or removed → no-access screen; only approved users or admins reach the board or the Academy. A legacy profile without `applicationRound` counts as round 1. No migration: removed accounts stay removed.
+- New sign-ups self-create a pending member profile; an admin approves them and sets privilege flags. The editor writes only changed fields, in a transaction that refuses conflicting, removed or no-longer-pending profiles, and refuses an approval for an older application round than the current one (`planUserSave` in `src/userEdit.js`). No client may delete a profile, write the registration lifecycle fields, or move a profile into or out of `rejected` (`registrationLifecycleFields`, `registrationDecisionUntouched` in `firestore.rules`).
+- Registration decisions are callables in `functions/registration.js`. Each runs in one transaction that re-reads the caller and the target, and refuses a stale decision (target no longer pending, or, when the client sends `expectedRound`, a different application round than the admin saw). Every decision screen (approve, reject, block, return to queue) captures the round when it opens (`applicationRoundOf` in `src/registration.js`) and sends it; a retry of the same decision is idempotent only for that round:
+  - **Reject application** (`rejectRegistration`, the default): `status: 'rejected'`, privileges reset, Auth stays enabled, `rejectedAt` (server time), `rejectedBy`, `reapplyAfter`, an optional applicant-visible `rejectionMessage`; audit `registration_rejected_{uid}_{round}` (holds the optional private note, never shown to the applicant). No task detach, no removal. A retry is an idempotent success with no second audit event.
+  - **Reject and block** (`rejectRegistration` with `mode: 'block'`, confirmed in the UI with a checkbox): the target must still be pending when the decision commits; then it tombstones and runs the normal removal saga (below, reason `registration_blocked`). The decision audit `registration_blocked_{uid}_{round}` records only what its transaction committed (`decision`, `profileRestricted`, `removalStatus: 'started'`); sign-in disabling is confirmed later by the removal's own audit event. Resumable on retry.
+  - **Request review again** (`requestRegistrationReview`, the applicant's own uid only): allowed for a rejected, non-disabled profile once `reapplyAfter` has passed (cooldown `REGISTRATION_REAPPLY_COOLDOWN_DAYS`, default 7, enforced on the server; the client copy uses `REAPPLY_COOLDOWN_DAYS`). Restores `pending` only, with no privileges, `applicationRound + 1` and `pendingSource: 'reapplication'`; audit `registration_reapplied_{uid}_{round}`. A duplicate request is a no-op.
+  - **Return to review queue** (`reconsiderRegistration`, admin, any time): rejected → pending, `pendingSource: 'reconsidered'`; audit `registration_reconsidered_{uid}_{round}`.
+- `removeUser` accepts `expectedStatus` (`approved` or `pending`) and refuses the removal if the target changed meanwhile; the tombstone and the removal op are written in one transaction. With `resumeOnly: true` it only finishes an existing unfinished removal and never starts one.
 - `disabled == true` denies nearly all access, with listed self-service exceptions (SECURITY.md §2).
 - Removal (`removeUser` → `functions/removalSaga.js`), phased and resumable:
   1. tombstone the profile;
   2. disable the Auth account (never delete it);
   3. delete FCM tokens;
   4. detach the user from active tasks (Posted history is kept);
-  5. write an immutable audit event.
+  5. write an immutable audit event (`user_removed`), only after steps 2–4 succeeded, so its `authAccountDisabled: true` is confirmed.
 
   An admin can't remove themselves or the last active admin. There's no restore feature.
+- Attribution and recovery (`functions/removalSaga.js`): the op's `requestedBy` (the deciding admin) stays `removedBy` on the tombstone and the audit event, whoever finishes the saga; a resuming admin is recorded as `resumedBy` / `completedBy`. The tombstoned profile carries `removalState` (`in_progress`, `failed` with `removalFailedPhase`, `done`; server-written only). A failed step writes one `user_removal_incomplete` audit event per step. Admin → People lists unfinished removals from that marker and "Finish removal" calls `removeUser` with `resumeOnly`. There is no automatic background retry.
+- Concurrency: a worker claims the op with a bounded lease (`LEASE_MS`, longer than the callable timeout; another worker may take over only after it expires). Every phase transition, the reassignment decision, each task-detach chunk with its cursor, and completion are transactions that check this worker still owns the op and that the phase (and cursor) are as expected; otherwise the worker stops without writing. A `done` op is terminal. Completion is one transaction: the `user_removed` audit event, `phase: 'done'` and the profile's `removalState: 'done'`; calling it again on a done op repairs a stale marker and does no external work. Auth calls stay outside transactions. A retried block resumes only for the application round recorded on its op (ops without a stored round are accepted).
 - The tombstone (`buildTombstonePatch` in `functions/removalSaga.js`) sets `status: 'removed'` and `disabled: true`, resets `role`, clears the task-work flags (`qa`, `captions`, `lead`), `skills` and availability, and deletes `email` and `notifPrefs`. It doesn't clear every profile field, so authorization MUST always require an active account and removal MUST leave no effective access (SECURITY.md §2).
 
 ### 4.4 Trash and retention
 
 - Tasks are never hard-deleted by a client. Trash is an admin-only marker change (`deletedAt`, `deletedBy`, `deletedByName`); restore clears all markers together; comment writes are frozen while trashed. Approved members can still read trashed tasks.
 - No job purges trashed tasks. Backend code skips them: reminders, task and comment triggers, `bulkAssign`, `adminOverrideStatus`.
-- `cleanupRetention` (daily) removes old reminder instances, read notifications, email delivery records, stale FCM tokens and daily usage docs. The windows are in that file.
+- `cleanupRetention` (daily) removes old reminder instances, read notifications, email delivery records, stale FCM tokens and daily usage docs. The windows are in that file. Each delete requires the document to be unchanged since it was read (`lastUpdateTime` precondition), pages use a cursor, and the legacy failed-reminder rule (by `fireAt`) applies only to reminders without `processedAt`.
 
 ### 4.5 Academy
 
 - Learners see published items in non-hidden categories; Academy editors (admin or `academyEditor`) see everything. Paths gate on status only.
 - Editors work in drafts (`courseDrafts`, `guideDrafts`). Each save raises `rev` by exactly one, so stale editors are rejected.
+- An editor's baseline `rev` moves only through its own confirmed save or publish. A refresh that reads a newer `rev` from the server marks a conflict (Load theirs / Keep mine) and never adopts that `rev` without its content (`refreshHead` in `src/academyDrafts.js`). Publish and preview wait for a running save (up to `SAVE_WAIT_MS`) and never use an unconfirmed `rev`; a publish conflict with unsaved input keeps the input.
+- Course outline capacity: at most 50 sections and 200 lessons per section (`src/academyCapacity.js`, mirrored by `outlineCapacityIssues` in `functions/academyProgression.js`). Every outline change that would grow past a limit is refused with a message; nothing is truncated; older over-limit courses keep all lessons and must be split before publishing. A first draft save and a publish are single transactions, refused before sending above `ONE_STEP_WRITE_BYTES` (estimated request size).
 - Publishing a course needs a current `checkCoursePrerequisites` verdict (`courseDraftChecks/{cid}`, matching `rev`). A published lesson's `kind`, `video` and `quiz`, and each answer key, must match the verdict when created or changed. Category-only moves of a published course are exempt.
 - Quiz grading, lesson completion, finishing, attempt requests and attempt grants are server-side callables (`functions/academyQuiz.js`, `functions/academyCompletion.js`). Clients can't write the completion fields (SECURITY.md §9).
+- Category text edits (`saveCategoryText` → `planCategoryEdit`, `src/academyCategoryEdit.js`) run in a transaction that writes only the fields the admin changed; a field another admin changed meanwhile is a conflict (Use theirs / Keep mine and save) and nothing is written; a deleted category is never re-created. Cover, visibility, ordering and the deletion lock are written only by their own single-field writers.
 - Category deletion: `lockCategoryForDeletion` → contents moved or deleted → `finalizeCategoryDeletion` (or `cancelCategoryDeletion`). A locked category accepts no new items.
 
 ### 4.6 Notifications and email
 
 - In-app notifications are the record. Push and email are on by default and can be switched off per user (`notifPrefs`; missing = on: `prefsAllow`, `pushAllow`, `emailAllow` in `functions/lib.js`). Per-type opt-out suppresses a user-controllable type entirely; catalog-required types (e.g. registration, approval) bypass per-type opt-out.
+- Registration notices (`planUserWriteNotices` in `functions/onUserWrite.js`): a first sign-up notifies admins under key `pending_{uid}`; a reapplication notifies them under `pending_{uid}_round{n}`, so each review request notifies once; approval notifies the person under `account_approved_{uid}`. Rejection, block and an admin's reconsideration send nothing.
 - Eligibility per type is in `NOTIF_APPLIES` (user-controllable types) and `REQUIRED_APPLIES` (catalog-required types), both in `functions/notificationPolicy.js`. Channels per type are in `NOTIFY_POLICY` (`functions/lib.js`). By default only `changes`, `account_approved` and `account_pending` include email; reminders can also produce a daily digest email (`sendDigestEmail`). Callers may override channels.
-- Delivery is per channel with leases (`functions/deliveryCore.js`) and deterministic notification ids. `retryDeliveries`, `dispatchReminders`, `weeklyTaskCheck` and `cleanupRetention` are scheduled with `maxInstances: 1`.
-- Email quota (`functions/emailQuota.js`): app-owned monthly and daily caps (defaults 2,800 and 90 recipients per UTC period), with priority shedding. Quota and incident requirements are in SECURITY.md §7.
+- Delivery is per channel with leases (`functions/deliveryCore.js`) and deterministic notification ids. Every attempt, retries included, re-checks the recipient's current eligibility and per-type and channel prefs (`deliverToUser` in `functions/lib.js`); the reminder digest re-checks them when it's sent (`flushDigests`). `retryDeliveries`, `dispatchReminders`, `weeklyTaskCheck` and `cleanupRetention` are scheduled with `maxInstances: 1`.
+- Email quota (`functions/emailQuota.js`): app-owned monthly and daily caps (defaults 2,800 and 90 recipients per UTC period), with priority shedding. `reserve()` runs on every attempt: a same-day retry reuses its one reservation; a retry in a later UTC day or month moves the unit there only if that period's caps allow, otherwise the delivery is suppressed and the unit released. A send whose outcome is uncertain (network failure, lost lease) stays counted as `uncertainCount`, never as sent. `reconcile` re-checks each record in its transaction and leaves claimed, leased or recently attempted ones alone. Quota and incident requirements are in SECURITY.md §7.
 
 ---
 
@@ -213,7 +229,7 @@ outcome) is an **administrative override**, available only through the
 - [ ] Navigation via `useNav()`; overlays are URL params; unsaved-edit guards kept.
 - [ ] Accessibility (labels, focus trap/restore, keyboard, reduced motion, contrast in light and dark) and 390 px mobile layout.
 - [ ] No needless re-renders of large lists.
-- [ ] Dates: workflow and reminders use `America/Winnipeg`; email quota periods are UTC; date-only strings aren't misparsed.
+- [ ] Dates: server schedules and reminders use `America/Winnipeg` (`TZ` in `functions/lib.js`); the client's "today" and days-to-due use the device's zone (`today`, `daysTo` in `src/data.js`); email quota periods are UTC; date-only strings aren't misparsed (`src/dateFormat.js`).
 
 ## 6. Backend and Firebase checklist
 
@@ -236,8 +252,8 @@ outcome) is an **administrative override**, available only through the
 |---|---|---|
 | `npm run build` | `vite build` (bundling only; there is no lint or type-check step) | no |
 | `npm test` | Node unit tests in `src/` | no |
-| `npm run test:ui` | Vitest + jsdom component tests | no |
-| `npm run test:functions` | Node unit tests in `functions/`, plus a syntax check of `functions/index.js` | no |
+| `npm run test:ui` | Vitest + jsdom component tests. Needs no `.env`: `vitest.config.js` sets a synthetic `demo-*` config on a closed loopback port and ignores `.env` files, and `src/test-setup.js` refuses non-loopback network requests | no |
+| `npm run test:functions` | Node unit tests in `functions/`, plus a syntax check of `functions/index.js`. Functions target Node 22; for runtime parity run it with a Node 22 binary first on `PATH` for that command | no |
 | `npm run test:emulator` | `test/` suites (top level only) on a throwaway Firestore emulator | yes |
 | `npm run test:academy` | Academy Firestore rules + Storage rules (Firestore + Storage emulators) | yes |
 | `npm run test:trigger` | Mention trigger end to end | yes |
@@ -327,16 +343,9 @@ Release reference, only when authorized:
 
 ## 11. Known documentation discrepancies
 
-Verified when this file was written; fix them when touching the area.
+None known: every entry listed here was corrected and the list was re-checked
+against the code on 2026-12-20. When you find a new one, add a row and fix it
+when you touch that area.
 
 | Source | Says | Implementation |
 |---|---|---|
-| `firestore.rules` Academy header comment; `docs/academy.md` role table | Editor = admin or the course's `instructorUid` | Global role: admin or `academyEditor` (`isAcademyEditor` in `firestore.rules`) |
-| `README.md` Testing section | `npm run build` is the "compile/lint gate" | Vite build only; no linter |
-| `README.md` Testing section | `test:headers` is a security-header check | Checks cache headers, routing and served bytes |
-| `README.md` Notification backend section | Push and email are "opt-in" | On unless disabled (`pushAllow`, `emailAllow` in `functions/lib.js`) |
-| `README.md` Testing section | Under the emulator the test-email callable sends for real | All email, including the test email, is skipped unless `EMAIL_FORCE_SEND=true` (`_deliver` in `functions/emailService.js`) |
-| `README.md` | Role table, collection list, test counts | Omit `academyEditor` and the Academy collections; counts are stale |
-| `functions/emailQuota.js` header | Daily safety limit 250 | Default 90 (`RESEND_DAILY_SAFETY_LIMIT`) |
-| `docs/incident-resend-usage.md` | The remediation is not implemented; provider usage shows "Unavailable" | The remediation has shipped, with a validated "last observed" usage display (`functions/resendObservationV1.js`) |
-| `functions/removeUser.js` header | Removal is "Reversible" | The audit event records `restorationAvailable: false` |

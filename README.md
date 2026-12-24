@@ -128,7 +128,8 @@ A deliberately small, flat codebase. Most "components" are functions inside `App
 │   ├── getEmailUsage.js       # Admin-only callable: read the sanitized last-observed usage
 │   ├── onTaskWrite.js         # Assignment/status notifications; reminder materialization
 │   ├── onCommentCreate.js     # @mention notifications
-│   ├── onUserWrite.js         # New registration → admins; approval → user
+│   ├── onUserWrite.js         # New registration or review request → admins; approval → user
+│   ├── registration.js        # Reject / block, request review again, return to queue (callables)
 │   ├── onFcmTokenWrite.js     # Privacy-safe push-device rollup on the user doc
 │   ├── dispatchReminders.js   # Hourly reminder dispatcher + leadership digest
 │   ├── retryDeliveries.js     # Retry sweep for unsettled email deliveries
@@ -144,7 +145,7 @@ A deliberately small, flat codebase. Most "components" are functions inside `App
     ├── seed.js                # Seed the emulator with demo users + tasks + notifications
     ├── import-csv.js          # Import a CSV into Firestore
     ├── backfill-assignee-uids.js  # One-off: backfill assigneeUids on existing tasks
-    └── verify-headers.mjs     # Hosting security-header check (npm run test:headers)
+    └── verify-headers.mjs     # Hosting cache headers, routing and served bytes (npm run test:headers)
 ```
 
 **Mental model for newcomers:**
@@ -194,6 +195,7 @@ Configuration lives in **three tiers**. Keep them separate, and never place a se
 | `IFC_REPLY_TO` | Monitored inbox for email Reply-To | *(unset)* |
 | `RESEND_MONTHLY_EMAIL_LIMIT` | App-owned monthly email cap (UTC calendar month) | `2800` |
 | `RESEND_DAILY_SAFETY_LIMIT` | App-owned daily runaway guard (clamped to the plan's 100/day) | `90` |
+| `REGISTRATION_REAPPLY_COOLDOWN_DAYS` | Days a rejected applicant waits before asking for another review (0–365). If you change it, also change `REAPPLY_COOLDOWN_DAYS` in `src/registration.js`, which the screens quote | `7` |
 
 **3 — Google Cloud secret** (never in any `.env` or frontend code).
 
@@ -264,6 +266,7 @@ Roles are flags on a user's profile; a person can hold several. Dashboards adapt
 | **QA reviewer** | `qa: true` | Grants **content-review authority** (Approve / Request changes). A **department**, not a production role — see below. |
 | **Caption / Upload** | `captions: true` | Work that begins after approval — captions, ready-to-post, overdue. |
 | **Department Lead** | `lead: true` + `department` | Receives the leadership follow-up digest. |
+| **Academy editor** | `academyEditor: true` (admins are editors too) | Creates, edits and publishes Creative Academy courses, lessons, quizzes, resources, learning paths and topics. A global role — there's no per-course owner. Category records are admin-only. |
 
 **Admin and QA are separate capability axes — not a hierarchy.**
 
@@ -284,6 +287,19 @@ Normal review authorization is a single predicate — `canMakeReviewDecision(use
 **Administrative override.** When an Admin must correct or recover the workflow — including forcing a status that is normally a QA decision — they use a deliberate **Administrative override** control (visually separated from the QA panel, never the Approve/Request-changes buttons). It requires selecting a destination status and a non-empty reason, shows a confirmation with the current status, destination, and reason, and runs through the `adminOverrideStatus` **Cloud Function** (server-controlled). The server records an explicit **`admin_override`** activity + immutable `auditEvents` record with the authenticated Admin's uid + name, the previous and resulting statuses, the reason, and a **server** timestamp — so the history clearly says *administratively overridden*, never *QA-approved*. Client-supplied identity, timestamps, and audit fields are never trusted.
 
 **QA is a distinct department, not another production role.** Reviewers land on a review-focused **Reviews** screen and approve or request changes only while an item is in review. They can **observe** all of production — search any task, read task detail, and view Team capacity — but can never **operate** it: QA carries no production skills or availability, is never staffed as owner/crew, never appears in auto-assignment or recommendations, and never counts toward production capacity. This holds even for an admin who is also QA (admin governs what you manage; QA governs the department you belong to). The exclusions run through central predicates (`isProductionMember` / `isAssignable`) and the user-doc invariant is enforced in Firestore rules.
+
+### Account lifecycle
+
+A profile is `pending`, `approved`, `rejected` or `removed`.
+
+- **Sign-up** creates a pending profile; the person sees a waiting screen and admins are notified.
+- **Review & approve** (Admin → People) gives access.
+- **Reject application** is the normal "no". The person can still sign in, sees a screen saying their application wasn't approved (with an optional message from the team), and can **Request review again** after a cooldown (7 days by default). Admins can add a private note that the applicant never sees, and can **Return to review queue** at any time.
+- **Reject and block** is the permanent option, behind an explicit confirmation: the account is removed and its sign-in disabled through the normal removal process, and it can't apply again.
+- **Remove** (for approved members) is unchanged.
+- **Unfinished removals.** If a removal or a block stops part-way (for example, sign-in couldn't be turned off), the account is already restricted and appears under **Admin → People → Unfinished removals**. **Finish removal** continues from where it stopped; steps already done aren't repeated, and the record keeps the admin who made the decision.
+
+Decisions are made by Cloud Functions (`functions/registration.js`, `removeUser`) and, for approval, a client transaction; each refuses a stale decision, for example rejecting someone another admin has just approved, or approving an application that has since been rejected and resubmitted. Each writes an audit event. A request for another review notifies admins once.
 
 ### Production workflow authorization (the assigned team)
 
@@ -389,7 +405,7 @@ A single-page React app talks **directly to Firestore** for all reads and writes
 
 ### Authentication & gating
 
-`App()` renders a gating ladder: **loading → signed-out → no profile → pending approval → the app**. A user's profile lives in `users/{uid}`; new sign-ups start as `pending` until an admin approves them. Sessions persist across reloads and restarts (Firebase's default local persistence) until the user signs out.
+`App()` renders a gating ladder: **loading → signed-out → no profile → pending approval / application not approved / no access → the app** (`accessScreenFor` in `src/registration.js`). A user's profile lives in `users/{uid}`; new sign-ups start as `pending` until an admin approves them (see [Account lifecycle](#account-lifecycle)). Sessions persist across reloads and restarts (Firebase's default local persistence) until the user signs out.
 
 ### Routing (URL-driven)
 
@@ -411,17 +427,20 @@ Overlays are URL-backed query parameters (`?compose=new`, `?edit=<id>`, `?panel=
 
 Three hooks in `App.jsx` power live data: `useAuthUser()`, `useProfile(uid)`, and `useCollection(path, canRead)`. Writes go straight to Firestore and are validated by rules; `onSnapshot` listeners stream the result back to every client. A persistent IndexedDB cache renders data instantly on repeat visits and works offline.
 
-**Primary collections:** `users` · `tasks` · `eventSeries` · `issues` · `notifications` · `reminderInstances` · `settings/notifications` · `emailDeliveries` · `systemUsage` · `adminDiagnostics` · `auditEvents`. Server-owned collections (`reminderInstances`, `emailDeliveries`, `systemUsage`, `adminDiagnostics`, `auditEvents`) are admin-read and never client-writable.
+**Primary collections:** `users` · `tasks` · `eventSeries` · `issues` · `notifications` · `reminderInstances` · `reminderDigests` · `settings/notifications` · `emailDeliveries` · `systemUsage` · `adminDiagnostics` · `adminOps` · `auditEvents`. Server-owned collections (`reminderInstances`, `reminderDigests`, `emailDeliveries`, `systemUsage`, `adminDiagnostics`, `adminOps`, `auditEvents`) are admin-read and never client-writable.
+
+**Creative Academy collections:** `courses` (with `lessons` and editor-only `quizKeys`) · `courseDrafts` (with `lessons`) · `courseDraftChecks` · `guides` · `guideDrafts` · `paths` · `academyCategories` · `academyTopics` · `academySettings` · `learnerProgress/{uid}` (course, guide, path and intro progress) · `quizAttempts`. The data model is in [`docs/academy.md`](docs/academy.md).
 
 ### Notification backend
 
 To keep the app proactive when no one has it open, Cloud Functions react to Firestore and dispatch notifications:
 
-- **Immediate** — `onTaskWrite` (assignment, status transitions), `onCommentCreate` (@mentions), `onUserWrite` (registration → admins, approval → user).
+- **Immediate** — `onTaskWrite` (assignment, status transitions), `onCommentCreate` (@mentions), `onUserWrite` (registration or review request → admins, approval → user).
 - **Scheduled** — an **hourly** dispatcher drains a materialized `reminderInstances` queue, claiming each instance with an atomic lease so overlapping runs can't double-send, and emits a daily **leadership follow-up digest**. A **weekly** Saturday check-in nudges the team about Sunday.
-- **Channels** — in-app is the system of record; push and email are per-user opt-in. Email is reserved for blocked/required/escalation cases and is quota-guarded (atomic reservation, priority shedding, monthly/daily caps).
+- **Channels** — in-app is the system of record; push and email are **on by default** and each person can turn them off (a missing preference counts as on: `pushAllow` / `emailAllow` in `functions/lib.js`). Email is reserved for a few cases (by default: changes requested, account approved, account pending — `NOTIFY_POLICY` in `functions/lib.js` — plus the daily reminder digest) and is quota-guarded (atomic reservation, priority shedding, monthly/daily caps).
+- **Who receives what** — eligibility per type is in `functions/notificationPolicy.js` (`NOTIF_APPLIES`, `REQUIRED_APPLIES`), mirrored by `src/notificationPolicy.js`. It is re-checked when sending: retries skip people who are no longer eligible or turned the type off, and the reminder digest re-checks eligibility and preferences before it's emailed. Reminder recipients are resolved by uid; only legacy tasks without uid identity fall back to a unique owner name.
 
-All notification writes use deterministic IDs and idempotency keys. Timezone math (`America/Winnipeg` ⇄ UTC) uses `luxon`.
+All notification writes use deterministic IDs and idempotency keys. Server schedules (reminders, digests, the weekly check-in) run on `America/Winnipeg` time, converted with `luxon`; email quota periods are UTC. In the app, "today" and days-to-due use the device's time zone, and date-only values (post dates) are shown as the same calendar day everywhere (`src/dateFormat.js`).
 
 ---
 
@@ -452,18 +471,18 @@ All notification writes use deterministic IDs and idempotency keys. Timezone mat
 
 ## Testing
 
-The project has no lint or type-check tooling (plain JSX). Pure logic and Cloud Functions run on **Node's built-in test runner**; rendered components run on **Vitest + jsdom**.
+The project has no lint or type-check tooling (plain JSX). Pure logic and Cloud Functions run on **Node's built-in test runner**; rendered components run on **Vitest + jsdom**. Each command prints its own test count.
 
 | Command | What it checks |
 | --- | --- |
-| `npm run build` | Frontend production build (Vite) — the compile/lint gate |
-| `npm test` (`node --test src/*.test.js`) | Pure frontend unit tests — **474** across 39 files |
-| `npm run test:ui` (Vitest + jsdom) | Rendered-component tests (`*.ui.test.jsx`) — **176** across 15 files |
-| `npm run test:functions` | Cloud Functions unit tests — **186** — plus `node --check functions/index.js` |
-| `npm run test:emulator` | Backend integration against a throwaway Firestore emulator (`test/*.test.js`) — **243** across 22 files |
-| `npm run verify` | Runs build + all four suites in sequence |
+| `npm run build` | Frontend production build (`vite build`) — bundling only; it is not a lint or type check |
+| `npm test` (`node --test src/*.test.js`) | Pure frontend unit tests |
+| `npm run test:ui` (Vitest + jsdom) | Rendered-component tests (`*.ui.test.jsx`) |
+| `npm run test:functions` | Cloud Functions unit tests, plus `node --check functions/index.js` |
+| `npm run test:emulator` | Backend integration against a throwaway Firestore emulator (top-level `test/*.test.js`) |
+| `npm run verify` | Runs build + the four suites above in sequence |
 
-Also available: `npm run test:headers` (Hosting security-header check), `npm run test:trigger` (a functions-triggered mention test) and `npm run test:academy` (Academy **Firestore + Storage** rules against throwaway Firestore + Storage emulators — the Storage suite needs both because `storage.rules` reads Firestore). There is no separate lint step — the project is plain JSX (no TypeScript), so a clean `npm run build` is the compile/lint gate.
+Also available, and **not** part of `verify`: `npm run test:headers` (builds, then checks what Hosting serves — cache headers, routing and bytes; not security headers), `npm run test:trigger` (mention trigger end to end), `npm run test:trigger:media` (learner-media marker trigger end to end), `npm run test:academy` (Academy **Firestore + Storage** rules against throwaway Firestore + Storage emulators — the Storage suite needs both because `storage.rules` reads Firestore) and `npm run test:safety` (backup-root and port separation). There is no separate lint step.
 
 **Frontend suites** cover the recurrence engine, content Title-Case, task-UX helpers, the **capacity engine**, date validation, theme resolution, stylesheet **guards** (input contrast; capacity expand-in-place), **QA-as-a-department** rules (production exclusions, capabilities), the pure **navigation mapping** including **notification destinations** (`nav.test.js`), and a **jsdom history-integration** suite (`nav.integration.test.js`) that drives the real router through push/back/forward, overlay-close-on-Back, launcher-replace, legacy-link migration, and the unsaved-form blocker.
 
@@ -476,7 +495,7 @@ Also available: `npm run test:headers` (Hosting security-header check), `npm run
 **Backend integration** is exercised against the running Emulator Suite with `firebase-admin` scripts (seed, assert, clean up) — assignment/QA/approval flows, idempotency, dispatcher lease de-duplication, and email quota behavior.
 
 > [!NOTE]
-> The emulator **skips real Resend calls** for trigger-driven email, so development never spends quota. Only the admin test-email callable sends for real — use a real inbox or `delivered@resend.dev`.
+> The emulator **skips every real Resend call** — trigger-driven email and the admin test email alike — so development never spends quota. Email is sent under the emulator only if `EMAIL_FORCE_SEND=true` is set (`_deliver` in `functions/emailService.js`); don't set it unless you mean to send real email. In production the test email goes to the address entered.
 
 ---
 

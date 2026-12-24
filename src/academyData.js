@@ -12,10 +12,10 @@
      • images are read with getBlob (auth-checked by storage.rules) → object URLs;
        no download URLs are ever requested or stored. */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { acquireShared, releaseShared, restartShared, sharedState, sessionGen, cachedImageUrl, storeImageUrl, retainImage, releaseImage, onAcademyClear, clearAcademySession } from "./academyCache.js";
+import { acquireShared, releaseShared, restartShared, sharedState, sessionGen, cachedImageUrl, storeImageUrl, retainImage, releaseImage, onAcademyClear, clearAcademySession, _clearImagePinsForTests } from "./academyCache.js";
 import {
-  collection, collectionGroup, doc, query, where, onSnapshot, getDoc, getDocs, getDocsFromServer,
-  setDoc, updateDoc, deleteDoc, addDoc, writeBatch, serverTimestamp, deleteField, FieldPath, runTransaction,
+  collection, collectionGroup, doc, query, where, onSnapshot, getDoc, getDocs, getDocsFromServer, getDocFromServer,
+  setDoc, updateDoc, deleteDoc, addDoc, writeBatch, serverTimestamp, deleteField, FieldPath, runTransaction, arrayUnion,
 } from "firebase/firestore";
 import { db, callFunction, getStorageInstance } from "./firebase";
 import { guardedImport } from "./appUpdate.js";
@@ -23,19 +23,26 @@ import { logIssue } from "./logging";
 import { courseCounters, newId, toMs, normalizeCategory, normalizeTopics, nameKey, slugId,
   isAcademyEditor, ACADEMY_CATEGORIES, LEGACY_CATEGORY_IDS, quizMode, publishBlockers, flatLessons, categoryIdFromName } from "./academyProgress.js";
 import { videoRecord } from "./academyVideo.js";
+import { fitText } from "./academyTextLimit.js";
+import { SECTION_MAX, writeSizeRefusal } from "./academyCapacity.js";
 import { createStarterCategories } from "./academyBootstrap.js";
-import { runCourseDeletion, pathsReferencingCourse } from "./academyDeletion.js";
+import { planCategoryEdit } from "./academyCategoryEdit.js";
+import { runCourseDeletion, pathsReferencingCourse, REF, classifyImageRefs, PENDING_IMAGES_MAX } from "./academyDeletion.js";
 import { courseRow } from "./academyCategoryDeletion.js";
 import { GUIDE_CONTENT_FIELDS, guideDraftFromLive, guidePublishIssues, guideRow } from "./academyGuides.js";
 import { orderCourses } from "./academyOrder.js";
-import { draftFromLive, buildPublishPlan, imagePathsOf, deletableAfterDraftSave, normalizeOutline, ownedByCourse } from "./academyDrafts.js";
+import { draftFromLive, buildPublishPlan, imagePathsOf, deletableAfterDraftSave, normalizeOutline, ownedByCourse, planDraftLessonWrites } from "./academyDrafts.js";
 
 const PURPOSE_DOC = "purposeVideo";
 
 /* ---- generic listeners ---------------------------------------------------- */
 /* Shared, lingering subscription (academyCache.js): `key` null = disabled. The
    first render after a revisit returns the last known state at once (no
-   skeleton flash), and the live listener keeps it current. */
+   skeleton flash), and the live listener keeps it current.
+   `loaded` means the first snapshot arrived — with Firestore's persistent cache
+   that can be the device's local copy, not a server confirmation. Anything that
+   decides whether to delete or overwrite reads the server instead
+   (getDocFromServer / getDocsFromServer, or a transaction). */
 function useShared(key, start, initial) {
   // the session generation is part of the identity: after a sign-out / account
   // or role change, readers re-subscribe under the new session
@@ -167,23 +174,35 @@ export function retryCategoryReads() {
   restartShared(docKey("academySettings/categoryIndex"), startDoc("academySettings/categoryIndex"), D_IDLE);
 }
 const stamp = (me, create = false) => ({ updatedAt: serverTimestamp(), updatedBy: me.id, ...(create ? { createdAt: serverTimestamp(), createdBy: me.id } : {}) });
-/* Create: id = slug of the name (stable afterwards); refuses a taken id. */
-export async function createCategory(me, { name, description = "", short = "" }, existingIds = []) {
-  let id = slugId(name);
-  if (existingIds.includes(id)) throw new Error(`A category with the id “${id}” already exists. Choose a different name.`);
-  await setDoc(doc(db, "academyCategories", id), { name: String(name).trim().slice(0, 60), short: String(short || "").trim().slice(0, 30), description: String(description || "").slice(0, 300), order: existingIds.length, hidden: false, cover: null, ...stamp(me, true) });
-  return id;
-}
+/* Categories are created only as hidden drafts (createCategoryDraft below), so a new
+   category and its hidden-index entry are written together. The older direct creator
+   (createCategory) had no callers and was removed. */
 export const updateCategory = (me, id, patch) => updateDoc(doc(db, "academyCategories", id), { ...patch, ...stamp(me) });
+/* The category editor's text save (AC-02). Planned against the CURRENT record inside a
+   transaction (planCategoryEdit, academyCategoryEdit.js): only the fields the admin
+   changed are written, a field someone else changed meanwhile is a conflict (nothing is
+   written), and a deleted category is reported, never re-created. Firestore re-runs the
+   plan on fresh data if the record changes during the transaction. */
+export const saveCategoryText = (me, id, { base, values }) => runTransaction(db, async (tx) => {
+  const ref = doc(db, "academyCategories", id);
+  const snap = await tx.get(ref);
+  const plan = planCategoryEdit(snap.exists() ? snap.data() : null, base, values);
+  if (plan.ok && !plan.noop) tx.update(ref, { ...plan.update, ...stamp(me) });
+  return plan;
+});
 /* v6 workspace: a NEW category is created as a private draft (hidden) the
    moment it has a name (or needs an id for its cover). The id is a slug plus a
    short random suffix, fixed forever after; renames never touch it. */
 // ≤ 40 chars in total (the rules' limit): a 35-char slug + "-" + 4 random chars.
 export const newCategoryId = (name) => categoryIdFromName(name, Math.random().toString(36).slice(2, 6));
-export async function createCategoryDraft(me, id, { name, description = "", short = "", order = 0 }, currentHidden = []) {
+/* The new (hidden) record and its entry in the hidden index are one batch. The index gets
+   ONLY this id, merged in with arrayUnion — never a list rebuilt from a client copy, which
+   could be stale, still loading or empty, and would undo another admin's hide/unhide or
+   another new category. Works offline and when the index doc doesn't exist yet. */
+export async function createCategoryDraft(me, id, { name, description = "", short = "", order = 0 }) {
   const b = writeBatch(db);
   b.set(doc(db, "academyCategories", id), { name: String(name || "Untitled category").trim().slice(0, 60) || "Untitled category", short: String(short || "").trim().slice(0, 30), description: String(description || "").slice(0, 300), order, hidden: true, cover: null, courseOrder: [], ...stamp(me, true) });
-  b.set(doc(db, "academySettings/categoryIndex"), { hidden: [...new Set([...currentHidden, id])], updatedAt: serverTimestamp(), updatedBy: me.id });
+  b.set(doc(db, "academySettings/categoryIndex"), { hidden: arrayUnion(id), updatedAt: serverTimestamp(), updatedBy: me.id }, { merge: true });
   await b.commit();
   return id;
 }
@@ -230,7 +249,9 @@ export async function categoryReferences(categoryId) {
    The plan is run item by item with the services below; the server locks the
    category first (re-checking against what was reviewed) and deletes the
    record last, only once nothing is filed under it (functions/
-   academyCategoryDeletion.js + the rules' categoryLocked()). */
+   academyCategoryDeletion.js + the rules' categoryLocked()).
+   categoryContents reads may be answered from the local cache: it builds the
+   review only, and the server's lock compares the review with its own reads. */
 export async function categoryContents(catId) {
   const ids = categoryIdsFor(catId);
   const q = (c) => getDocs(query(collection(db, c), where("category", "in", ids)));
@@ -426,8 +447,8 @@ export const useLessons = (courseId, enabled = true) =>
 export const usePurposeVideo = () => useDocState(`academySettings/${PURPOSE_DOC}`, true);
 /* Category artwork: { art: { [categoryId]: imageRef } } — ids are fixed in code. */
 export const useCategoryArt = () => useDocState("academySettings/categories", true);
-export const saveCategoryArt = (me, art) =>
-  setDoc(doc(db, "academySettings/categories"), { art, updatedAt: serverTimestamp(), updatedBy: me.id });
+/* Legacy artwork is read-only: category covers replaced it. Its unused writer
+   (saveCategoryArt, which replaced the whole map) was removed. */
 /* "Start here" introduction watched flag (the learner's own). */
 export const useIntroState = (uid) => useDocState(uid ? `learnerProgress/${uid}/intro/purposeVideo` : null, !!uid);
 export const setIntroWatched = (uid, watched) =>
@@ -596,13 +617,22 @@ export const shapePriorKnowledge = (pk, selfId = null) => ({
   courseIds: [...new Set(((pk && pk.courseIds) || []).map(String))].filter((id) => id && id !== selfId).slice(0, 10),
   note: String((pk && pk.note) || "").trim().slice(0, 300),
 });
+/* The outline as stored: every section and every lesson id — never cut off to fit
+   (academyCapacity.js). More sections than the rules accept is refused with a message
+   the editor shows; a section that is already over the lesson limit (an older course)
+   is kept in full, and publishing asks for it to be split first. */
+const outlineShape = (modules) => {
+  const mods = Array.isArray(modules) ? modules : [];
+  if (mods.length > SECTION_MAX) throw Object.assign(new Error(`A course can have up to ${SECTION_MAX} sections. Remove or merge sections, then try again.`), { code: "too-large" });
+  return mods.map((m) => ({ id: m.id || newId(), title: String(m.title || "").slice(0, 120), lessonIds: [...(m.lessonIds || [])] }));
+};
 export const courseShape = (d) => ({
   title: String(d.title || "").trim().slice(0, 120),
   category: normalizeCategory(d.category), level: d.level, topics: normalizeTopics(d.topics), topicIds: topicIdsOf(d),
-  about: String(d.about || "").slice(0, 20000),
+  about: fitText(d.about),
   outcomes: (d.outcomes || []).map((s) => String(s).trim()).filter(Boolean).slice(0, 20),
   requirements: (d.requirements || []).map((s) => String(s).trim()).filter(Boolean).slice(0, 20),
-  modules: (d.modules || []).slice(0, 50).map((m) => ({ id: m.id || newId(), title: String(m.title || "").slice(0, 120), lessonIds: (m.lessonIds || []).slice(0, 200) })),
+  modules: outlineShape(d.modules),
   cover: d.cover || null,
   previewVideo: d.previewVideo ? videoRecord(d.previewVideo.ok ? d.previewVideo : { ok: true, ...d.previewVideo }) : null,
   // v6.6 "Recommended prior knowledge": advisory course ids + a short note (never a gate)
@@ -614,13 +644,9 @@ export const courseShape = (d) => ({
 /* v6.6: courses and lessons are only ever written through the workspace's
    draft → publish flow (saveCourseDraft / publishCourseDraft), which the rules
    and the server prerequisite check are built around. The pre-workspace direct
-   writers (createCourse, updateCourse, saveLesson, deleteLesson, getQuizKey)
-   were removed so nothing can save a live course or lesson another way. */
-export async function saveCourseOrder(me, courseId, course, modules, lessons) {
-  const patch = { modules: modules.map((m) => ({ id: m.id || newId(), title: String(m.title || "").slice(0, 120), lessonIds: (m.lessonIds || []).slice(0, 200) })), updatedAt: serverTimestamp(), updatedBy: me.id };
-  Object.assign(patch, courseCounters({ ...course, modules: patch.modules }, lessons));
-  await updateDoc(doc(db, "courses", courseId), patch);
-}
+   writers (createCourse, updateCourse, saveLesson, deleteLesson, getQuizKey, and
+   the unused saveCourseOrder) were removed so nothing can save a live course or
+   lesson another way. */
 export async function setContentStatus(coll, me, id, status) {
   const patch = { status, updatedAt: serverTimestamp(), updatedBy: me.id };
   if (status === "published") patch.publishedAt = serverTimestamp();
@@ -636,7 +662,7 @@ const guideShape = (d) => ({
   video: d.video ? videoRecord(d.video.ok ? d.video : { ok: true, ...d.video }) : null,
   thumbMode: d.thumbMode === "custom" && d.thumb ? "custom" : "source",
   videoMeta: d.video ? shapeVideoMeta(d.videoMeta) : null,
-  body: String(d.body || "").slice(0, 20000),
+  body: fitText(d.body),
   resources: (d.resources || []).filter((r) => r && r.url).slice(0, 20).map(shapeResource),
   thumb: d.thumb || null,
   durationMinutes: Math.max(0, Math.round(Number(d.durationMinutes) || 0)),
@@ -657,7 +683,7 @@ const shapeGuideDraft = (g) => ({
   video: g.video ? videoRecord(g.video.ok ? g.video : { ok: true, ...g.video }) : null,
   videoMeta: g.video ? shapeVideoMeta(g.videoMeta) : null,
   thumbMode: g.thumbMode === "custom" && g.thumb ? "custom" : "source",
-  body: String(g.body || "").slice(0, 20000),
+  body: fitText(g.body),
   resources: (g.resources || []).filter((r) => r && r.url).slice(0, 20).map(shapeResource),
   thumb: g.thumb || null,
   durationMinutes: g.video ? 0 : Math.max(0, Math.round(Number(g.durationMinutes) || 0)),   // a reading estimate, text-only
@@ -745,10 +771,17 @@ export async function deleteGuideHard(me, gid) {
     try { const rs = await getDocs(query(collectionGroup(db, "guideReviews"), where("guideId", "==", gid))); await batchDelete(rs.docs.map((x) => x.ref)); }
     catch { reviewsLeft = true; /* left behind; never shown once the resource is gone */ }
   }
-  const keep = images.length ? await imagesReferencedElsewhere(images, null, { guideId: gid }).catch(() => new Set(images)) : new Set();
-  const failed = [];
-  for (const p of images.filter((x) => !keep.has(x))) { try { await deleteImage(p); } catch (e) { if (e?.code !== "storage/object-not-found") failed.push(p); } }
-  return { pendingCleared: failed.length === 0 && !reviewsLeft, failedImages: failed, keptShared: [...keep] };
+  // an image whose check fails (or is answered from the cache) is NOT deleted
+  // and is reported as not cleaned up — never as "kept because shared"
+  const status = images.length ? await imageReferenceStatus(images, null, { guideId: gid }) : new Map();
+  const failed = [], unverified = [], kept = [];
+  for (const p of images) {
+    const st = status.get(p);
+    if (st === REF.REFERENCED) { kept.push(p); continue; }
+    if (st !== REF.UNREFERENCED) { unverified.push(p); failed.push(p); continue; }
+    try { await deleteImage(p); } catch (e) { if (e?.code !== "storage/object-not-found") failed.push(p); }
+  }
+  return { pendingCleared: failed.length === 0 && !reviewsLeft, failedImages: failed, unverifiedImages: unverified, keptShared: kept };
 }
 /* Impact checks before a deletion read the SERVER only (never the local cache): offline,
    they fail visibly and the review offers Retry instead of showing unconfirmed results. */
@@ -841,7 +874,17 @@ export function deleteCourseHard(me, courseId, pending = null) {
       try { pathsAffected = await pathsUsingCourse(id); } catch {}
       return { exists: course.exists() || draft.exists(), title: course.exists() ? course.data().title : draft.exists() ? draft.data().title : "", contentRefs, images, pathsAffected };
     },
-    markPending: (id, entry) => setDoc(doc(db, PENDING_DOC), { courses: { [id]: { title: String(entry.title).slice(0, 120), images: entry.images.slice(0, 200), at: Date.now() } }, updatedAt: serverTimestamp(), updatedBy: me.id }, { merge: true }),
+    // ADD to the entry (in a transaction: concurrent runs or an earlier run's
+    // leftovers are never dropped); refused, before anything is deleted, if the
+    // entry would grow past PENDING_IMAGES_MAX — never silently truncated
+    markPending: (id, entry) => runTransaction(db, async (tx) => {
+      const ref = doc(db, PENDING_DOC);
+      const snap = await tx.get(ref);
+      const prev = snap.exists() ? snap.data().courses?.[id] : null;
+      const images = [...new Set([...(Array.isArray(prev?.images) ? prev.images : []), ...entry.images])];
+      if (images.length > PENDING_IMAGES_MAX) throw Object.assign(new Error("This course has too many images to delete in one go."), { code: "too-many-images" });
+      tx.set(ref, { courses: { [id]: { title: String(entry.title).slice(0, 120), images, at: Date.now() } }, updatedAt: serverTimestamp(), updatedBy: me.id }, { merge: true });
+    }),
     deleteContent: async (refs) => {
       for (const r of refs) if (r && r.draftBatch) { const b = writeBatch(db); r.draftBatch.forEach((x) => b.delete(x)); await b.commit(); }
       await batchDelete(refs.filter((r) => !(r && r.draftBatch)));
@@ -849,9 +892,24 @@ export function deleteCourseHard(me, courseId, pending = null) {
     deleteProgress: async (id) => { const s = await getDocs(query(collectionGroup(db, "courseProgress"), where("courseId", "==", id))); await batchDelete(s.docs.map((d) => d.ref)); return s.docs.length; },
     deleteAttempts: async (id) => { const s = await getDocs(query(collectionGroup(db, "attempts"), where("courseId", "==", id))); await batchDelete(s.docs.map((d) => d.ref)); return s.docs.length; },
     deleteImage,
-    referencedElsewhere: imagesReferencedElsewhere,
+    referenceStatus: (paths, id) => imageReferenceStatus(paths, id),
     isNotFound: (e) => e && e.code === "storage/object-not-found",
-    clearPending: (id) => updateDoc(doc(db, PENDING_DOC), new FieldPath("courses", id), deleteField(), "updatedAt", serverTimestamp(), "updatedBy", me.id),
+    // remove only what this run resolved; drop the entry only when the run
+    // was complete and nothing is left in it. Returns whether it was dropped.
+    settlePending: (id, { resolved, complete }) => runTransaction(db, async (tx) => {
+      const ref = doc(db, PENDING_DOC);
+      const snap = await tx.get(ref);
+      const prev = snap.exists() ? snap.data().courses?.[id] : null;
+      if (!prev) return complete;
+      const done = new Set(resolved);
+      const remaining = (Array.isArray(prev.images) ? prev.images : []).filter((p) => !done.has(p));
+      if (complete && !remaining.length) {
+        tx.update(ref, new FieldPath("courses", id), deleteField(), "updatedAt", serverTimestamp(), "updatedBy", me.id);
+        return true;
+      }
+      tx.update(ref, new FieldPath("courses", id, "images"), remaining, "updatedAt", serverTimestamp(), "updatedBy", me.id);
+      return false;
+    }),
   }, courseId, pending);
 }
 
@@ -860,7 +918,7 @@ export const lessonShape = (d) => ({
   moduleId: d.moduleId || "",
   kind: ["video", "written", "exercise", "resource"].includes(d.kind) ? d.kind : (d.video ? "video" : "written"),
   video: d.video ? videoRecord(d.video.ok ? d.video : { ok: true, ...d.video }) : null,
-  description: String(d.description || "").slice(0, 20000),
+  description: fitText(d.description),
   resources: (d.resources || []).filter((r) => r && r.url).slice(0, 20).map(shapeResource),
   thumb: d.thumb || null,
   thumbMode: d.thumbMode === "custom" && d.thumb ? "custom" : "source",
@@ -937,36 +995,46 @@ export async function uploadImage(path, blob, contentType, { timeoutMs = 90000, 
       (e) => finish(() => { try { e.bucket = st?.app?.options?.storageBucket || ""; } catch { /* frozen error */ } reject(e); }));
   });
 }
-/* Which of `paths` are still used by anything OTHER than course `courseId`:
+/* Where each of `paths` is used, besides course `courseId` / guide `guideId`:
    another course or course draft (cover), any live or draft lesson (thumb),
-   a quick guide (thumb), a learning path or category (cover). Folder
-   ownership alone isn't enough — data copied between courses can point at
-   another course's file. If a check can't complete, the path counts as still
-   used (an image is only deleted when it's provably unreferenced). */
-export async function imagesReferencedElsewhere(paths, courseId, { guideId = null } = {}) {
-  const keep = new Set();
-  const notThisCourse = (d) => {
-    // lesson docs live at courses/{cid}/lessons/{lid} or courseDrafts/{cid}/lessons/{lid}
-    const owner = d.ref.parent?.parent;
-    return owner ? owner.id !== courseId : d.id !== courseId;
-  };
+   a quick guide or its draft (thumb), a learning path or category (cover).
+   Folder ownership alone isn't enough — data copied between courses can point
+   at another course's file. Server reads only (never the local cache).
+   Returns Map<path, REF>; never throws: a query that fails, or that the SDK
+   answers from the cache, makes the path UNKNOWN (see classifyImageRefs). */
+export async function imageReferenceStatus(paths, courseId, { guideId = null } = {}) {
+  const out = new Map();
+  const asResult = (r, ownerOf) => r.status !== "fulfilled" ? { ok: false, fromCache: true, docs: [] }
+    : { ok: true, fromCache: r.value?.metadata?.fromCache !== false, docs: (r.value?.docs || []).map((d) => ({ id: d.id, ...(ownerOf ? { ownerId: ownerOf(d) } : {}) })) };
+  // lesson docs live at courses/{cid}/lessons/{lid} or courseDrafts/{cid}/lessons/{lid}
+  const lessonOwner = (d) => d.ref?.parent?.parent?.id ?? null;
   for (const p of [...new Set(paths)].filter(Boolean)) {
+    const rs = await Promise.allSettled([
+      getDocsFromServer(query(collection(db, "courses"), where("cover.path", "==", p))),
+      getDocsFromServer(query(collection(db, "courseDrafts"), where("cover.path", "==", p))),
+      getDocsFromServer(query(collectionGroup(db, "lessons"), where("thumb.path", "==", p))),
+      getDocsFromServer(query(collection(db, "guides"), where("thumb.path", "==", p))),
+      getDocsFromServer(query(collection(db, "guideDrafts"), where("thumb.path", "==", p))),
+      getDocsFromServer(query(collection(db, "paths"), where("cover.path", "==", p))),
+      getDocsFromServer(query(collection(db, "academyCategories"), where("cover.path", "==", p))),
+    ]);
+    const [courses, courseDrafts, lessons, guides, guideDrafts, pathsQ, categories] = rs;
+    let st;
     try {
-      const qs = await Promise.all([
-        getDocs(query(collection(db, "courses"), where("cover.path", "==", p))),
-        getDocs(query(collection(db, "courseDrafts"), where("cover.path", "==", p))),
-        getDocs(query(collectionGroup(db, "lessons"), where("thumb.path", "==", p))),
-        getDocs(query(collection(db, "guides"), where("thumb.path", "==", p))),
-        getDocs(query(collection(db, "paths"), where("cover.path", "==", p))),
-        getDocs(query(collection(db, "academyCategories"), where("cover.path", "==", p))),
-        getDocs(query(collection(db, "guideDrafts"), where("thumb.path", "==", p))),
-      ]);
-      const [courses, drafts, lessons, guides, pathsQ, cats, guideDrafts] = qs;
-      if ([...courses.docs, ...drafts.docs].some((d) => d.id !== courseId) || lessons.docs.some(notThisCourse)
-        || [...guides.docs, ...guideDrafts.docs].some((d) => d.id !== guideId) || pathsQ.size || cats.size) keep.add(p);
-    } catch { keep.add(p); }
+      st = classifyImageRefs({
+        courses: asResult(courses), courseDrafts: asResult(courseDrafts), lessons: asResult(lessons, lessonOwner),
+        guides: asResult(guides), guideDrafts: asResult(guideDrafts), paths: asResult(pathsQ), categories: asResult(categories),
+      }, { courseId, guideId });
+    } catch { st = REF.UNKNOWN; }
+    out.set(p, st);
   }
-  return keep;
+  return out;
+}
+/* Which of `paths` must be KEPT: used elsewhere, or not provably unused (an
+   image is only deleted when the server confirms nothing else references it). */
+export async function imagesReferencedElsewhere(paths, courseId, { guideId = null } = {}) {
+  const status = await imageReferenceStatus(paths, courseId, { guideId });
+  return new Set([...new Set(paths)].filter(Boolean).filter((p) => status.get(p) !== REF.UNREFERENCED));
 }
 /* The images a course may delete now: in its own folders AND unreferenced elsewhere. */
 async function safeToDeleteFor(courseId, paths) {
@@ -976,6 +1044,13 @@ async function safeToDeleteFor(courseId, paths) {
   return own.filter((p) => !keep.has(p));
 }
 
+/* An image left behind by a clean-up that couldn't delete it: recorded in the issue log
+   so an admin can find it after the editor is closed (the editor also retries it after
+   its next save). Never throws. */
+export function reportImageCleanupFailure(paths, where) {
+  if (!paths || !paths.length) return;
+  Promise.resolve(logIssue({ kind: "error", action: "academy image clean-up incomplete", note: String(where || ""), message: paths.join(", ").slice(0, 900) })).catch(() => {});
+}
 export async function deleteImage(path) {
   const [{ ref, deleteObject }, st] = await Promise.all([guardedImport("firebase/storage", () => import("firebase/storage")), getStorageInstance()]);
   await deleteObject(ref(st, path));
@@ -1010,21 +1085,28 @@ function pumpImages() {
 /* A component that no longer needs an image (it unmounted, e.g. the learner
    moved on) withdraws its interest; a download that hasn't STARTED and that
    nobody waits for any more leaves the queue, so it never delays the images on
-   the screen the learner moved to. */
+   the screen the learner moved to. A withdrawal is bound to the job it waited
+   on, and counts once: it can never cancel a later job for the same path that
+   another component is waiting on (e.g. one queued after a sign-out cleared
+   the queue while this component's download was still running). */
+function withdraw(path, job) {
+  if (job.started || job.waiters <= 0) return;
+  job.waiters -= 1;
+  if (job.waiters > 0) return;
+  const i = _queue.indexOf(job);
+  if (i >= 0) _queue.splice(i, 1);
+  if (_inflight.get(path)?.job === job) _inflight.delete(path);
+  job.reject(cancelled());
+}
 export function releaseImageRequest(path) {
   const f = _inflight.get(path);
-  if (!f || f.job.started) return;
-  f.job.waiters -= 1;
-  if (f.job.waiters > 0) return;
-  const i = _queue.indexOf(f.job);
-  if (i >= 0) _queue.splice(i, 1);
-  _inflight.delete(path);
-  f.job.reject(cancelled());
+  if (f) withdraw(path, f.job);
 }
-export async function imageObjectUrl(path, { timeoutMs = IMAGE_TIMEOUT_MS, waiter = false } = {}) {
+/* Internal: `{ promise, job }` for a path — a cache hit has no job. */
+function requestImage(path, { timeoutMs = IMAGE_TIMEOUT_MS, waiter = false } = {}) {
   const hit = cachedImageUrl(path);
-  if (hit) return hit;
-  if (_inflight.has(path)) { const f = _inflight.get(path); if (waiter) f.job.waiters += 1; return f.promise; }
+  if (hit) return { promise: Promise.resolve(hit), job: null };
+  if (_inflight.has(path)) { const f = _inflight.get(path); if (waiter) f.job.waiters += 1; return f; }
   const gen = sessionGen();
   const run = async () => {
     let timer;
@@ -1032,46 +1114,80 @@ export async function imageObjectUrl(path, { timeoutMs = IMAGE_TIMEOUT_MS, waite
     const load = (async () => {
       const [{ ref, getBlob }, st] = await Promise.all([storageModule(), getStorageInstance()]);
       const blob = await getBlob(ref(st, path));
-      const url = URL.createObjectURL(blob);
-      // a download from a previous session is revoked, never cached
-      if (!storeImageUrl(path, url, gen)) throw Object.assign(new Error("Signed out."), { code: "cancelled" });
-      return url;
+      // A download from a previous session is revoked, never cached. If the
+      // path is already cached (this download outlived a timeout and a retry
+      // won), the cached URL is kept and this one is revoked.
+      const kept = storeImageUrl(path, URL.createObjectURL(blob), gen);
+      if (!kept) throw Object.assign(new Error("Signed out."), { code: "cancelled" });
+      return kept;
     })();
     try { return await Promise.race([load, timeout]); } finally { clearTimeout(timer); }
   };
   const job = { run, resolve: null, reject: null, started: false, waiters: waiter ? 1 : 0 };
   const p = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; _queue.push(job); pumpImages(); })
     .finally(() => { if (_inflight.get(path)?.promise === p) _inflight.delete(path); });
-  _inflight.set(path, { promise: p, job });
-  return p;
+  const entry = { promise: p, job };
+  _inflight.set(path, entry);
+  return entry;
+}
+export async function imageObjectUrl(path, opts) {
+  return requestImage(path, opts).promise;
 }
 /* `visible`: start loading only once the image is on (or near) the screen.
-   While mounted the cached URL is retained (never evicted under it). */
+   While mounted on a path, the component pins it (never evicted under it) —
+   whether or not it was cached yet. Results are applied only by the effect run
+   that asked for them: after the path changes, an older request finishing (or
+   timing out) late can't overwrite the newer image's state. */
+/* A download cancelled because the session changed (sign-out / account switch cleared the
+   queue, or a finished download belonged to the old session) is asked for again while the
+   component still needs it, under the new session — it never stays "loading". */
 export function useImageUrl(imageRef, visible = true) {
   const path = imageRef?.path || null;
   const [state, setState] = useState(() => ({ path, url: path ? cachedImageUrl(path) : null, error: false }));
-  const alive = useRef(true);
-  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     if (!path) return undefined;
     retainImage(path);
     return () => releaseImage(path);
-  }, [path, state.url]);
+  }, [path]);
+  // A new session (sign-out, account or access change) revokes every object URL.
+  // An image that had already LOADED (or failed) drops its URL at once and is asked
+  // for again under the new session's permissions (an error if they no longer allow
+  // it). One still downloading is re-requested by its cancellation (below), in order.
+  const settledRef = useRef(false);
+  settledRef.current = !!(state.url || state.error);
+  useEffect(() => onAcademyClear(() => {
+    if (!settledRef.current) return;
+    settledRef.current = false;
+    setState((s) => ({ path: s.path, url: null, error: false }));
+    setAttempt((n) => n + 1);
+  }), []);
   useEffect(() => {
     if (!path) { setState({ path, url: null, error: false }); return; }
     const cached = cachedImageUrl(path);
     if (cached) { setState({ path, url: cached, error: false }); return; }
     if (!visible) { setState((s) => (s.path === path && !s.url && !s.error ? s : { path, url: null, error: false })); return; }
     setState({ path, url: null, error: false });
+    let current = true;
     let waiting = true;
-    imageObjectUrl(path, { waiter: true }).then(
-      (url) => { waiting = false; if (alive.current) setState({ path, url, error: false }); },
-      (e) => { waiting = false; if (alive.current && e?.code !== "cancelled") setState({ path, url: null, error: true }); });
-    return () => { if (waiting) releaseImageRequest(path); };
-  }, [path, visible]);
+    const g = sessionGen();
+    const req = requestImage(path, { waiter: true });
+    req.promise.then(
+      (url) => { waiting = false; if (current) setState({ path, url, error: false }); },
+      (e) => {
+        waiting = false;
+        if (!current) return;
+        if (e?.code !== "cancelled") setState({ path, url: null, error: true });
+        else if (sessionGen() !== g) setAttempt((n) => n + 1);   // the session changed: ask again
+      });
+    return () => {
+      current = false;
+      if (waiting && req.job) withdraw(path, req.job);
+    };
+  }, [path, visible, attempt]);
   return state.path === path ? state : { path, url: null, error: false };
 }
-export const _resetImageCacheForTests = () => { clearAcademySession(); _active = 0; };
+export const _resetImageCacheForTests = () => { clearAcademySession(); _clearImagePinsForTests(); _active = 0; };
 
 
 /* =====================================================================
@@ -1099,19 +1215,23 @@ const shapeDraftLesson = (l) => {
 /* Everything the course workspace needs. Opening writes NOTHING: a course
    with no draft is edited from a copy of the live docs, persisted on the
    first change. */
-export async function loadCourseWorkspace(cid) {
-  const [dSnap, lSnap] = await Promise.all([getDoc(draftRef(cid)), getDoc(doc(db, "courses", cid))]);
+/* `fromServer`: never answer from the local cache (throws offline) — used when
+   the result decides whether an image may be deleted. */
+export async function loadCourseWorkspace(cid, { fromServer = false } = {}) {
+  const readDoc = fromServer ? getDocFromServer : getDoc;
+  const readDocs = fromServer ? getDocsFromServer : getDocs;
+  const [dSnap, lSnap] = await Promise.all([readDoc(draftRef(cid)), readDoc(doc(db, "courses", cid))]);
   const liveCourse = lSnap.exists() ? { id: cid, ...lSnap.data() } : null;
-  const liveLessons = liveCourse ? (await getDocs(collection(db, `courses/${cid}/lessons`))).docs.map((d) => ({ id: d.id, ...d.data() })) : [];
+  const liveLessons = liveCourse ? (await readDocs(collection(db, `courses/${cid}/lessons`))).docs.map((d) => ({ id: d.id, ...d.data() })) : [];
   if (dSnap.exists()) {
-    const dl = await getDocs(collection(db, `courseDrafts/${cid}/lessons`));
+    const dl = await readDocs(collection(db, `courseDrafts/${cid}/lessons`));
     const head = dSnap.data();
     const lessons = Object.fromEntries(dl.docs.map((d) => [d.id, d.data()]));
     return { draftExists: true, head: { rev: head.rev, publishedRev: head.publishedRev }, course: normalizeOutline(head, lessons), lessons, liveCourse, liveLessons };
   }
   if (liveCourse) {
     const keys = {};
-    await Promise.all(liveLessons.filter((l) => quizMode(l) !== "none").map(async (l) => { const k = await getDoc(doc(db, `courses/${cid}/quizKeys/${l.id}`)); if (k.exists()) keys[l.id] = k.data(); }));
+    await Promise.all(liveLessons.filter((l) => quizMode(l) !== "none").map(async (l) => { const k = await readDoc(doc(db, `courses/${cid}/quizKeys/${l.id}`)); if (k.exists()) keys[l.id] = k.data(); }));
     const { course, lessons } = draftFromLive(liveCourse, liveLessons, keys);
     return { draftExists: false, head: { rev: 0, publishedRev: 0 }, course, lessons, liveCourse, liveLessons };
   }
@@ -1130,25 +1250,40 @@ export async function saveCourseDraft(me, cid, { course, lessons, dirtyLessonIds
     const data = { ...shapeDraftCourse(course), rev, publishedRev: snap.exists() ? Number(snap.data().publishedRev || 0) : 0, updatedAt: serverTimestamp(), updatedBy: me.id };
     if (snap.exists()) tx.update(draftRef(cid), data);
     else tx.set(draftRef(cid), { ...data, createdAt: serverTimestamp(), createdBy: me.id });
-    const ids = writeAll || !snap.exists() ? Object.keys(lessons) : dirtyLessonIds;
-    for (const id of ids) if (lessons[id]) tx.set(doc(db, `courseDrafts/${cid}/lessons/${id}`), { ...shapeDraftLesson(lessons[id]), updatedAt: serverTimestamp() });
-    for (const id of deletedLessonIds) tx.delete(doc(db, `courseDrafts/${cid}/lessons/${id}`));
+    // One operation per lesson doc, chosen by the model being saved (planDraftLessonWrites):
+    // even if a caller lists an id as both changed and deleted, a lesson the model still
+    // has is written, never deleted.
+    const plan = planDraftLessonWrites(lessons, [...dirtyLessonIds, ...deletedLessonIds], { writeAll: writeAll || !snap.exists() });
+    const shapedLessons = plan.upserts.map((id) => [id, shapeDraftLesson(lessons[id])]);
+    // Checked before the commit: an over-size save throws here, so nothing is written (academyCapacity.js).
+    const tooLarge = writeSizeRefusal([data, ...shapedLessons.map(([, l]) => l)], "save");
+    if (tooLarge) throw tooLarge;
+    for (const [id, l] of shapedLessons) tx.set(doc(db, `courseDrafts/${cid}/lessons/${id}`), { ...l, updatedAt: serverTimestamp() });
+    for (const id of plan.deletes) tx.delete(doc(db, `courseDrafts/${cid}/lessons/${id}`));
     return rev;
   });
 }
 /* After a successful save: replaced/removed uploads that nothing references any
-   more. References are re-read from the SERVER at clean-up time — the stored
-   draft and the published course — plus the editor's in-memory draft, so a
+   more. References are re-read from the SERVER (never the local cache) at
+   clean-up time — the stored draft and the published course, then every other
+   reference (imageReferenceStatus) — plus the editor's in-memory draft, so a
    publish from another tab (or a stale cache) can never cause an image the
-   learners still see to be deleted. */
-export async function cleanupDraftImages(cid, candidates, { course, lessons }) {
+   learners still see to be deleted. Offline, nothing is deleted. */
+/* `local` is the editor's model, or a function returning its CURRENT model: it is read
+   after the server reads and again before each delete, so an image brought back meanwhile
+   (e.g. Undo of a lesson removal) is never deleted. */
+export async function cleanupDraftImages(cid, candidates, local) {
   if (!cid || !candidates || !candidates.length) return [];
-  const ws = await loadCourseWorkspace(cid);                 // throws → nothing is deleted
-  const draftPaths = new Set([...imagePathsOf(course, lessons), ...(ws.draftExists ? imagePathsOf(ws.course, ws.lessons) : [])]);
+  const current = () => { const m = typeof local === "function" ? local() : local; return imagePathsOf(m?.course, m?.lessons); };
+  const ws = await loadCourseWorkspace(cid, { fromServer: true });   // throws → nothing is deleted
+  const draftPaths = new Set([...current(), ...(ws.draftExists ? imagePathsOf(ws.course, ws.lessons) : [])]);
   const livePaths = imagePathsOf(ws.liveCourse, Object.fromEntries((ws.liveLessons || []).map((l) => [l.id, l])));
   const paths = await safeToDeleteFor(cid, deletableAfterDraftSave(candidates, { draftPaths, livePaths }, cid));
   const failed = [];
-  for (const p of paths) { try { await deleteImage(p); } catch (e) { if (e?.code !== "storage/object-not-found") failed.push(p); } }
+  for (const p of paths) {
+    if (current().has(p)) continue;                          // referenced again meanwhile
+    try { await deleteImage(p); } catch (e) { if (e?.code !== "storage/object-not-found") failed.push(p); }
+  }
   return failed;
 }
 
@@ -1194,7 +1329,10 @@ async function publishCourseDraftOnce(me, cid, expectedRev, { showCategory = fal
   // verdict — the checks above are for quick feedback only.
   const res = (await callFunction("checkCoursePrerequisites", { courseId: cid, rev: expectedRev })).data;
   if (!res.ok) throw Object.assign(new Error(res.issues[0]?.message || "Fix the problems listed, then publish."), { code: "blocked", blockers: res.issues.map((i) => i.message) });
-  if (2 + plan.upserts.length * 2 + plan.removes.length * 2 > 480) throw Object.assign(new Error("This course has too many lessons to publish in one step."), { code: "too-large" });
+  if (2 + plan.upserts.length * 2 + plan.removes.length * 2 > 480) throw Object.assign(new Error(`This publish would change ${plan.upserts.length + plan.removes.length} lessons, and up to 239 can be published at once. Nothing was published. Move some lessons into another course, then publish again.`), { code: "too-large" });
+  // Size, checked before anything is sent: the same documents the transaction writes (academyCapacity.js).
+  const tooLarge = writeSizeRefusal([courseShape(plan.course), ...plan.upserts.flatMap((u) => [lessonShape(u.live), ...(u.key ? [u.key] : [])])], "publish");
+  if (tooLarge) throw tooLarge;
   const newRev = await runTransaction(db, async (tx) => {
     const cur = await tx.get(draftRef(cid));
     if (!cur.exists() || Number(cur.data().rev) !== expectedRev) throw Object.assign(new Error("This course was changed somewhere else since you last saved. Reload to review the latest version, then publish."), { code: "conflict" });

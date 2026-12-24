@@ -54,6 +54,7 @@ import {
   useLeaderCourseProgressIn, useLeaderGuideReviewsIn, useCategoryArt, useIntroState, setIntroWatched,
   useCategoryRecords, useCategoryIndex, useTopicRecords, retryCategoryReads, loadCourseWorkspace, useCourseDrafts, useGuideDrafts, loadGuideWorkspace,
 } from "./academyData.js";
+import { CategoryReadError } from "./academyCategorySetup.jsx";
 /* Editing code is its own chunk (round 7): learners never download the
    workspace or the editors. Each editor is wrapped in the editor scope it needs. */
 const AcademyWorkspace = retryableLazy(() => guardedImport("AcademyWorkspace", () => import("./AcademyWorkspace.jsx")));
@@ -152,24 +153,6 @@ function AcademyRoutes({ me, users, isAdmin, nav, R }) {
 /* ===================================================================
    Learn home
    =================================================================== */
-/* Build a lookup of the lesson docs that in-progress paths reference, so their
-   next step / percent is accurate on the home screen (bounded: started paths only). */
-function usePathContext(paths, me, courses, guides, progressByCourse, reviewsByGuide) {
-  const lessonPaths = useMemo(() => {
-    const set = new Set();
-    for (const p of paths) for (const it of p.items || []) if (it.type === "lesson" && it.courseId && it.lessonId) set.add(`courses/${it.courseId}/lessons/${it.lessonId}`);
-    return [...set].sort();
-  }, [paths]);
-  const lessonDocs = useManyDocs(lessonPaths);
-  return useMemo(() => {
-    const ctx = { me, courses: {}, guides: {}, lessons: {}, progressByCourse, reviews: reviewsByGuide, hidden: [] };
-    for (const c of courses) ctx.courses[c.id] = c;
-    for (const g of guides) ctx.guides[g.id] = g;
-    for (const [path, d] of Object.entries(lessonDocs.byPath)) { const m = path.match(/^courses\/([^/]+)\/lessons\/([^/]+)$/); if (m) ctx.lessons[`${m[1]}/${m[2]}`] = d; }
-    return { ctx, loaded: lessonDocs.loaded };
-  }, [me, courses, guides, lessonDocs, progressByCourse, reviewsByGuide]);
-}
-
 /* A card's clickable surface: a real link when it has a destination (so it
    opens in a new tab, shows its address, works with Back), else a button. */
 function CardTarget({ href, navigate, onOpen, className, children, ...rest }) {
@@ -499,6 +482,8 @@ function CategoryPage({ me, users, isAdmin, categoryId, R, preview = false }) {
   // Hooks stay ABOVE the early returns (they'd change the hook order once the taxonomy loads).
   const draftDocs = useCourseDrafts(preview ? me : null);
   const guideDraftDocs = useGuideDrafts(preview ? me : null);
+  // a failed category read says so (with Try again) — never an endless skeleton
+  if (tax.error) return <div className="sb-page"><CategoryReadError /></div>;
   if (!tax.loaded) return <div className="sb-page"><Skeleton lines={6} /></div>;
   if (!category) return <NotAvailable R={R} what="category" />;
   // Same ordering function as the workspace's drag-and-drop list.
@@ -597,7 +582,8 @@ function AllCategories({ me, R }) {
     <div className="sb-page ac-home">
       <Breadcrumb R={R} items={[{ label: "Learn", to: "/learn" }, { label: "All categories" }]} />
       <h1 className="ac-h1">All categories</h1>
-      {!loaded ? (
+      {tax.error ? <CategoryReadError />
+      : !loaded ? (
         <div className="ac-catgrid" aria-busy="true" aria-label="Loading categories">{[0, 1, 2, 3].map((i) => <div key={i} className="ac-catcard"><div className="ac-catart sb-skel" style={{ aspectRatio: "3 / 4" }} /></div>)}</div>
       ) : cErr ? <div className="sb-empty" role="alert">Couldn't load the Academy. Check your connection and try again.</div>
         : tax.visible.length === 0 ? <div className="sb-empty">No categories yet.</div>
@@ -665,7 +651,8 @@ function BrowsePage({ me, isAdmin, browse, R }) {
         <span className="ac-cardsub">{loaded ? `${list.length} result${list.length === 1 ? "" : "s"}` : ""}</span>
         <label className="ac-cardsub">Sort <select className="sb-select" value={browse.sort || ""} onChange={(e) => set({ sort: e.target.value })} aria-label="Sort results"><option value="">Relevance</option><option value="recent">Recently added</option></select></label>
       </div>
-      {!loaded ? <CourseGridSkeleton />
+      {tax.error ? <CategoryReadError />
+        : !loaded ? <CourseGridSkeleton />
         : cErr ? <div className="sb-empty" role="alert">Couldn't load the library.</div>
         : list.length === 0 ? <div className="sb-empty">Nothing matches {browse.q ? <>“{browse.q}”</> : "those filters"}.</div>
         : (
@@ -790,6 +777,7 @@ function CourseOverview({ me, users, isAdmin, courseId, pathCtx = null, R }) {
     if (course.data?.title) document.title = `${course.data.title} · Learn · IFC Creatives Board`;
   }, [course.data?.title]);
 
+  if (tax.error) return <div className="sb-page"><BackLink to="/learn" label="Creative Academy" R={R} /><CategoryReadError /></div>;
   if (!course.loaded || !tax.loaded) return <div className="sb-page" aria-busy="true"><BackLink to="/learn" label="Creative Academy" R={R} /><Skeleton lines={6} /></div>;
   if (!visible) return <NotAvailable R={R} />;
   // The course record is here: show its title and cover now; lessons and the
@@ -1244,7 +1232,9 @@ function AttemptRow({ lesson, course, progress, used, name, staff }) {
 function LessonView({ me, users, isAdmin, courseId, lessonId, pathCtx = null, R }) {
   const tax = useTax();
   const course = useCourse(courseId);
-  const visible = !!course.data && canViewCourse(me, course.data, tax.hidden);
+  // Hidden categories are only known once the category reads succeed: until then
+  // (or if they fail) nothing is treated as visible — fail closed, never "no hidden".
+  const visible = tax.loaded && !tax.error && !!course.data && canViewCourse(me, course.data, tax.hidden);
   const lessons = useLessons(courseId, visible);
   const progress = useProgress(me.id, courseId);
   const lesson = lessons.docs.find((l) => l.id === lessonId);
@@ -1261,7 +1251,8 @@ function LessonView({ me, users, isAdmin, courseId, lessonId, pathCtx = null, R 
   }, [open, lessonId, me.id, courseId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (lesson?.title) document.title = `${lesson.title} · Learn · IFC Creatives Board`; }, [lesson?.title]);
 
-  if (!ready) return <div className="sb-page"><Skeleton lines={8} /></div>;
+  if (tax.error) return <div className="sb-page"><BackLink to="/learn" label="Creative Academy" R={R} /><CategoryReadError /></div>;
+  if (!ready || !tax.loaded) return <div className="sb-page"><Skeleton lines={8} /></div>;
   if (!visible) return <NotAvailable R={R} />;
   return <LessonBody me={me} users={users} R={R} c={course.data} lessons={lessons.docs} progress={progress.data} courseId={courseId} lessonId={lessonId} pathCtx={pathCtx} editor={canEditCourse(me, course.data)} />;
 }
@@ -2419,12 +2410,13 @@ function GuideBody({ g, tax, R }) {
 function GuideView({ me, users, isAdmin, guideId, R }) {
   const tax = useTax();
   const guide = useGuide(guideId);
-  const visible = !!guide.data && canViewContent(me, guide.data, tax.hidden);
+  const visible = tax.loaded && !tax.error && !!guide.data && canViewContent(me, guide.data, tax.hidden);   // fail closed until categories are known
   const review = useGuideReview(me.id, guideId);
   const [busy, setBusy] = useState(false);
   const [toggleErr, setToggleErr] = useState("");
   useEffect(() => { if (guide.data?.title) document.title = `${guide.data.title} · Learn · IFC Creatives Board`; }, [guide.data?.title]);
-  if (!guide.loaded || !review.loaded) return <div className="sb-page"><BackLink to="/learn" label="Creative Academy" R={R} /><Skeleton lines={6} /></div>;
+  if (tax.error) return <div className="sb-page"><BackLink to="/learn" label="Creative Academy" R={R} /><CategoryReadError /></div>;
+  if (!guide.loaded || !review.loaded || !tax.loaded) return <div className="sb-page"><BackLink to="/learn" label="Creative Academy" R={R} /><Skeleton lines={6} /></div>;
   if (!visible) return <NotAvailable R={R} what="resource" />;
   const g = { id: guideId, ...guide.data };
   const reviewed = guideReviewed(review.data);
@@ -2545,16 +2537,20 @@ function PathView({ me, users, isAdmin, pathId, R }) {
   const progress = useAllProgress(me.id);
   const reviews = useAllGuideReviews(me.id);
   const mine = usePathProgressDoc(me.id, pathId);
-  const { ctx, loaded: refsLoaded } = useResolvedPath(visible ? path.data : null, me, progress.byCourse, reviews.byGuide);
+  // A step's availability depends on hidden categories: resolve steps (and record a
+  // completion) only once the categories are known.
+  const taxOk = tax.loaded && !tax.error;
+  const { ctx, loaded: refsLoaded } = useResolvedPath(visible && taxOk ? path.data : null, me, progress.byCourse, reviews.byGuide);
   const [editing, setEditing] = useState(false);
   // Remember a GENUINE completion (every required step reachable and done) on
   // the learner's own doc, so later path edits can't erase that history.
-  const liveDone = useMemo(() => (visible && refsLoaded && path.data ? pathProgress(resolvePathItems(path.data, ctx)).completed : false), [visible, refsLoaded, path.data, ctx]);
+  const liveDone = useMemo(() => (visible && taxOk && refsLoaded && path.data ? pathProgress(resolvePathItems(path.data, ctx)).completed : false), [visible, taxOk, refsLoaded, path.data, ctx]);
   useEffect(() => {
     if (liveDone && mine.loaded && !mine.data?.completedAt) recordPathCompleted(me.id, pathId, !!mine.data).catch(() => {});
   }, [liveDone, mine.loaded, mine.data?.completedAt]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (path.data?.title) document.title = `${path.data.title} · Learn · IFC Creatives Board`; }, [path.data?.title]);
-  const ready = path.loaded && progress.loaded && reviews.loaded && mine.loaded && (!visible || refsLoaded);
+  const ready = path.loaded && progress.loaded && reviews.loaded && mine.loaded && tax.loaded && (!visible || refsLoaded);
+  if (tax.error) return <div className="sb-page"><BackLink to="/learn" label="Creative Academy" R={R} /><CategoryReadError /></div>;
   if (!ready) return <div className="sb-page"><BackLink to="/learn" label="Creative Academy" R={R} /><Skeleton lines={6} /></div>;
   if (!visible) return <NotAvailable R={R} what="learning path" />;
   const p = path.data;

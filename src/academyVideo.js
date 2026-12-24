@@ -146,6 +146,33 @@ export function videoFromRecord(rec) {
   return null;
 }
 
+/* A video's identity: everything playback needs — provider, id and, for an
+   unlisted Vimeo video, its privacy hash (without it the player can't open the
+   video). Null for an absent or malformed record. */
+export function videoKey(rec) {
+  const v = videoFromRecord(rec);
+  return v ? [v.provider, v.id, v.hash || ""].join(":") : null;
+}
+export const sameVideo = (a, b) => videoKey(a) === videoKey(b);
+
+/* What an editor's link box means, kept apart from the stored record:
+     empty   — no link (the stored video is cleared);
+     invalid — text that isn't a supported link yet; the stored record is NOT
+               changed, so the editor must report it (publishing would otherwise
+               use the last valid video while the box shows something else);
+     valid   — a supported link; `record` is what to store, `changed` whether it
+               differs from `stored` (hash included). */
+export function videoInputState(raw, stored) {
+  const text = String(raw || "").trim();
+  if (!text) return { state: "empty", changed: !!stored };
+  const parsed = parseVideoLink(text);
+  if (!parsed.ok) return { state: "invalid", parsed, reason: parsed.reason, changed: false };
+  const record = videoRecord(parsed);
+  return { state: "valid", parsed, record, changed: !sameVideo(stored, record) };
+}
+/* The publish-readiness message for a link box left invalid. */
+export const UNRESOLVED_VIDEO_MESSAGE = "This video link isn't a supported link. Fix it or clear it before publishing.";
+
 /* Is a stored record publishable? Format only (provider + id shape, optional
    Vimeo hash): never depends on the provider being reachable. Mirrors
    validVideoRecord in functions/academyProgression.js (parity-tested). */

@@ -486,3 +486,15 @@ test("the account menu is the profile panel: one panel at a time; other params (
   assert.match(q, /panel=search/); assert.match(q, /path=p1/); assert.doesNotMatch(q, /panel=profile/);
   assert.equal(parseLocation("/home", "?panel=menu").overlay.panel, null);
 });
+
+// KB-02: closing the task drawer is recognised from the path it leaves.
+test("drawerTaskId: the task id of a drawer path, null for anything else", async () => {
+  const { drawerTaskId, parseLocation } = await import("./nav.js");
+  assert.equal(drawerTaskId("/content/abc123"), "abc123");
+  assert.equal(drawerTaskId("/content/abc123/"), "abc123");
+  assert.equal(drawerTaskId("/content/a%20b"), "a b");
+  assert.equal(drawerTaskId("/content/%E0%A4%A"), "%E0%A4%A", "a malformed escape doesn't throw");
+  for (const p of ["/", "/workflow", "/content", "/content/", "/content/a/b", "/learn/course/x", "", null, undefined]) assert.equal(drawerTaskId(p), null, String(p));
+  // agrees with the router's own reading of the same paths
+  for (const id of ["t1", "AJWc3AlgoC5gQVl86H7J"]) assert.equal(drawerTaskId(`/content/${id}`), parseLocation(`/content/${id}`, "").contentId);
+});

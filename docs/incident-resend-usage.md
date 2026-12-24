@@ -2,6 +2,17 @@
 
 Living record of the remediation. This file is committed in stages alongside the code.
 
+> **Current status (checked against the code on 2026-12-20).** The sections below are the
+> historical record and describe each stage as it was written. Since then:
+> - **Option A is implemented**: the exhaustion-marker writers were removed, and legacy
+>   markers are ignored (`functions/emailQuota.js`).
+> - Provider usage is **no longer shown as "Unavailable"**: the admin panel shows the
+>   validated, display-only **last observed** usage (`functions/resendObservationV1.js`).
+>   It never feeds enforcement.
+> - Provider-period enforcement stays **off** (`PROVIDER_PERIOD_BASED_ENFORCEMENT_ENABLED = false`).
+>   Sending is governed only by the app-owned caps (2,800 per UTC month, 90 per UTC day by
+>   default) and priority gates.
+
 ## Root cause (mechanism — proven from code)
 `functions/resendUsage.js applyObservation()` used a monotonic floor with **no plan-capacity
 validation**: `monthlyUsed = max(monthlyUsedBeforeSend + units, prevMonthly + units)`. If the
